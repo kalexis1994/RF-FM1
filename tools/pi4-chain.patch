@@ -1,0 +1,498 @@
+--- a/fm1-core/src/jit_a64.rs
++++ b/fm1-core/src/jit_a64.rs
+@@ -169,6 +169,10 @@
+     pub fn sub_lsl(&mut self, rd: Reg, rn: Reg, rm: Reg, sh: u32) { self.e(0x4b00_0000 | rm << 16 | sh << 10 | rn << 5 | rd); }
+     pub fn subs(&mut self, rd: Reg, rn: Reg, rm: Reg) { self.e(0x6b00_0000 | rm << 16 | rn << 5 | rd); }
+     pub fn cmp(&mut self, rn: Reg, rm: Reg) { self.subs(ZR, rn, rm); }
++    pub fn adds(&mut self, rd: Reg, rn: Reg, rm: Reg) { self.e(0x2b00_0000 | rm << 16 | rn << 5 | rd); }
++    pub fn adcs(&mut self, rd: Reg, rn: Reg, rm: Reg) { self.e(0x3a00_0000 | rm << 16 | rn << 5 | rd); }
++    pub fn sbcs(&mut self, rd: Reg, rn: Reg, rm: Reg) { self.e(0x7a00_0000 | rm << 16 | rn << 5 | rd); }
++    pub fn nzcv(&mut self, rd: Reg) { self.e(0xd53b_4200 | rd); }
+     pub fn adds_x(&mut self, rd: Reg, rn: Reg, rm: Reg) { self.e(0xab00_0000 | rm << 16 | rn << 5 | rd); }
+     pub fn subs_x(&mut self, rd: Reg, rn: Reg, rm: Reg) { self.e(0xeb00_0000 | rm << 16 | rn << 5 | rd); }
+     pub fn cmp_x(&mut self, rn: Reg, rm: Reg) { self.e(0xeb00_0000 | rm << 16 | rn << 5 | ZR); }
+--- a/fm1-core/src/jit.rs
++++ b/fm1-core/src/jit.rs
+@@ -575,6 +575,8 @@
+                     .iter()
+                     .take_while(|o| match o.fast {
+                         Fast::Swap { idx } => !swaps[idx as usize].1.may_jump(),
++                        #[cfg(target_arch = "aarch64")]
++                        _ if self.stops && !self.profile && live_sum(o).is_some() => true,
+                         _ => !o.careful,
+                     })
+                     .count();
+@@ -1168,6 +1170,14 @@
+         }
+     }
+
++    // The FM-1 packs NZCV in exactly this order in the low nibble.
++    // Save all four bits, even across an interior probe or a split pair
++    // of low/high halves. A subsequent compare can clobber native flags.
++    fn save_nzcv(&mut self) {
++        self.a.nzcv(9);
++        self.a.lsr_imm(9, 9, 28);
++        self.a.str(9, CPU, std::mem::offset_of!(Cpu, flags) as u32);
++    }
+     // The carry bit is in w1. Preserve the other guest flags and x0.
+     fn set_carry(&mut self) {
+         let flags = std::mem::offset_of!(Cpu, flags) as u32;
+@@ -1528,6 +1538,8 @@
+         self.a.b_cond(AC::Eq, check);
+         self.a.cold(true);
+         self.a.bind(check);
++        // Zero stop PC marks a busy slice. Leave exactly at the budget.
++        self.a.cbz(KEEP2, out);
+         for r in 0..16u8 {
+             self.peek_reg(4, r);
+             self.a.ldr(3, CPU, off_probe(r as u32));
+@@ -1609,6 +1621,17 @@
+     let mut bus_used = false;
+     match fast {
+         Fast::Nop => {}
++        Fast::AddC { d, a, b, sub } if g.stops && !profile => {
++            let lhs = g.read_reg(a);
++            let rhs = g.read_reg(b);
++            let dst = g.write_reg(d);
++            g.a.ldr(9, CPU, std::mem::offset_of!(Cpu, flags) as u32);
++            g.a.ubfx(9, 9, crate::F_C.trailing_zeros(), 1);
++            g.a.cmp_imm(9, 1);
++            if sub { g.a.sbcs(dst, lhs, rhs); }
++            else { g.a.adcs(dst, lhs, rhs); }
++            g.save_nzcv();
++        }
+         Fast::MovI { d, v } => {
+             let dst = g.write_reg(d);
+             g.a.mov32(dst, v);
+@@ -2318,6 +2341,26 @@
+     bus_used
+ }
+
++// A live carry between the two halves of a wide sum otherwise forces
++// the low half out of the compiled prefix and breaks every incoming link.
++// Never treat a dual-issue head as an independent flag writer.
++#[cfg(target_arch = "aarch64")]
++fn live_sum(o: &crate::BOp) -> Option<(u8, u8, u8, bool)> {
++    if !o.careful || o.pair_head || o.glue { return None; }
++    let (d, a, b, op) = match o.fast {
++        Fast::Alu3 { d, a, b, op } => (d, a, b, op),
++        Fast::Alu2 { d, b, op } => (d, d, b, op),
++        Fast::A4 { d, s, op, rk: 0, rv } => (d, s, rv as u8, op),
++        _ => return None,
++    };
++    match op {
++        Op::Add => Some((d, a, b, false)),
++        Op::Sub => Some((d, a, b, true)),
++        Op::RSub => Some((d, b, a, true)),
++        _ => None,
++    }
++}
++
+ // Normalize register operands before considering a wrapping multiply-add.
+ // A subtract can fuse only in the order accumulator minus product.
+ #[cfg(target_arch = "aarch64")]
+@@ -2362,7 +2405,7 @@
+         // of a different register. Preserve both instruction boundaries
+         // for probe copies and leave all paired operations alone.
+         if !probe && !previous_glued && !op.pair_head && !op.glue {
+-            if let Some(next) = iter.peek().filter(|n| !n.pair_head && !n.glue) {
++            if let Some(next) = iter.peek().filter(|n| !n.careful && !n.pair_head && !n.glue) {
+                 if let Some((d, a, b, c, sub)) = mac_operands(op.fast, next.fast) {
+                     let x = g.read_reg(a);
+                     let y = g.read_reg(b);
+@@ -2378,10 +2421,51 @@
+             }
+         }
+         if probe && ins > 0 && !previous_glued {
+-            g.probe_point(pc, ins);
++            if ops.len() >= 32 && !ops.last().unwrap().fast.may_jump() {
++                // The next call may extend past this block. Stop at the
++                // interior PC and let the scheduler start a fresh block.
++                let cut = g.a.label();
++                g.a.cmp_imm(STOPI, ins);
++                g.a.b_cond(AC::Eq, cut);
++                g.a.cold(true);
++                g.a.bind(cut);
++                g.exit_imm(pc, ins);
++                g.a.cold(false);
++            } else {
++                g.probe_point(pc, ins);
++            }
+         }
+         previous_glued = op.glue;
+         let next_pc = pc + op.len as u32;
++        if let Some((d, a, b, sub)) = live_sum(op) {
++            let lhs = g.read_reg(a);
++            let rhs = g.read_reg(b);
++            let dst = g.write_reg(d);
++            if sub { g.a.subs(dst, lhs, rhs); }
++            else { g.a.adds(dst, lhs, rhs); }
++            // A register-cache eviction only emits loads/stores, preserving
++            // the native carry. Do not cross a probe or a dual-issue boundary.
++            if !probe && !previous_glued {
++                if let Some(next) = iter.peek().filter(|n| !n.pair_head && !n.glue) {
++                    if let Fast::AddC { d, a, b, sub } = next.fast {
++                        let lhs = g.read_reg(a);
++                        let rhs = g.read_reg(b);
++                        let dst = g.write_reg(d);
++                        if sub { g.a.sbcs(dst, lhs, rhs); }
++                        else { g.a.adcs(dst, lhs, rhs); }
++                        g.save_nzcv();
++                        pc = next_pc + next.len as u32;
++                        ins += 2;
++                        iter.next();
++                        continue;
++                    }
++                }
++            }
++            g.save_nzcv();
++            pc = next_pc;
++            ins += 1;
++            continue;
++        }
+         if let Fast::Swap { idx: s } = op.fast {
+             // a dual-issue pair run second instruction first (the pair rule's result, as
+             // `exec_careful_op` runs it whole): the second with both ticks taken, then the head
+@@ -2485,13 +2569,20 @@
+     };
+     // A probe copy may include pairs, stopping only between whole pairs.
+     // A probe inside one still goes through the runner's precise slow path.
+-    // End where the runner's block from the stop would: at a jump, or short of the
+-    // 32 ops a block holds (`Cpu::build_block`), else the block from the stop runs on past
+-    // this one's end, and its checks come at another instruction
++    // For a block truncated at the decode limit the probe copy stops
++    // at the interior boundary instead of running through it.
+     let probe_ok = stops == Some(true) && ops.len() > 1 && then.is_empty()
+         && ops.iter().all(|o| !matches!(o.fast, Fast::IfBlk { has_else: true, .. }))
+-        && (ops.len() < 32 || ops.last().is_some_and(|o| o.fast.may_jump()));
++        && (ops.len() < 32 || ops.last().is_some_and(|o| o.fast.may_jump())
++            || (!profile && guard.is_none() && (0x0200_0000..0x0400_0000).contains(&pc0)));
+     let probe_l = probe_ok.then(|| g.a.label());
++    // A busy core may reach a linked flash block with less than a
++    // block left. Only use an instruction count as an index when all
++    // boundaries in the probe copy are legal, including the last one.
++    let tail = (probe_ok && !profile && guard.is_none()
++        && (0x0200_0000..0x0400_0000).contains(&pc0)
++        && ops.iter().all(|o| !o.pair_head && !o.glue && !o.careful
++            && !matches!(o.fast, Fast::Swap { .. }))).then(|| g.a.label());
+     // prologue (entry from Rust); chained blocks enter at the body
+     g.a.stp_pre(29, 30, SP, -FRAME);
+     g.a.stp(CPU, CTX, SP, 16);
+@@ -2511,76 +2602,86 @@
+     // x24 is callee-saved, including across the DSP and bus helpers.
+     if g.stops { g.a.ldr(KEEP2, CPU, off_stop_pc()); }
+     let body = g.a.here();
+-    if probe_ok {
+-        g.a.movz(STOPI, 0, 0);
+-    }
+-    // a runner's stretch (`Cpu::stop_pc`): entered after the call's first block, from the end
+-    // of a block compiled whole, this is where one of the runner's calls ends. Back to Rust
+-    // here when the runner could decide otherwise from here on: the stop lies in this block,
+-    // a helper may have reached a peripheral, the stretch is spent (`STRETCH_ROOM` short of
+-    // the limit), or this block isn't compiled whole (its rest runs interpreted)
++    // Only a RAM block must defer interior probe dispatch until after
++    // checking its code. Flash can branch straight to the probe copy.
++    let deferred = probe_ok && guard.is_some();
++    if deferred { g.a.movz(STOPI, 0, 0); }
++    let check = g.a.label();
++    let run = g.a.label();
++    let stop = g.a.label();
++    let cost = insns(ops) + then.len() as u32;
+     if let Some(whole) = stops {
+-        let (go, stop) = (g.a.label(), g.a.label());
+-        g.a.cbz(DONE, go);
+-        g.a.cbz(KEEP2, go);
+-        if whole {
++        // Initial entry, or a non-probing call. Enforce the exact cap.
++        g.a.cbz(DONE, check);
++        g.a.cbz(KEEP2, check);
++        if whole && cost <= crate::STRETCH_ROOM {
++            // A chained probe has to leave a full block of headroom
++            // anyway. This also proves the current prefix fits.
++            g.a.add_imm(9, DONE, crate::STRETCH_ROOM);
++            g.a.cmp(9, LIMIT);
++            g.a.b_cond(AC::Hs, stop);
++            g.a.ldr(9, CPU, off_stop_io());
++            g.a.cbnz(9, stop);
++
+             let bytes: u32 = ops.iter().map(|o| o.len as u32).sum();
+-            let (compare, on) = (g.a.label(), g.a.label());
+             g.a.mov32(4, pc0);
+-            // back at the stop pc, this block's start: the runner's own test, made here, as
+-            // jit_wasm.rs does. The registers and sp as when its probe began is polling with
+-            // nothing to do: leave (the runner stops the core). Else the lap goes on: the
+-            // runner would only call again with the same stretch (DUELL's core 1 came back
+-            // every 7 instructions). The registers are all in memory at a block's entry.
+-            // Most chained blocks do not start at the probe PC. Keep the
+-            // full register comparison out of their instruction cache lines.
+-            g.a.subs(9, KEEP2, 4);
+-            g.a.b_cond(AC::Eq, compare);
++            g.a.sub(9, KEEP2, 4);
++            g.a.cmp_imm(9, bytes);
++            g.a.b_cond(AC::Hs, run);
++            // Only a probe at the block's first PC needs all 17 comparisons.
++            let hit = g.a.label();
++            g.a.b(hit);
+             g.a.cold(true);
++            g.a.bind(hit);
++            let compare = g.a.label();
++            g.a.cbz(9, compare);
++            if let Some(probe) = probe_l {
++                if deferred {
++                    g.a.movz(STOPI, 1, 0);
++                    g.a.b(run);
++                } else {
++                    g.a.b(probe);
++                }
++            } else {
++                g.a.b(stop);
++            }
+             g.a.bind(compare);
+             for r in 0..16u8 {
+                 g.a.ldr(4, CPU, off_reg(r));
+                 g.a.ldr(3, CPU, off_probe(r as u32));
+                 g.a.cmp(4, 3);
+-                g.a.b_cond(AC::Ne, on);
++                g.a.b_cond(AC::Ne, run);
+             }
+             g.a.ldr(4, CPU, off_sp());
+             g.a.ldr(3, CPU, off_probe(16));
+             g.a.cmp(4, 3);
+-            g.a.b_cond(AC::Ne, on);
++            g.a.b_cond(AC::Ne, run);
+             g.a.b(stop);
+-            // the stop pc inside the block, past its start: leave before it, or, where the
+-            // probe copy serves the block, run it (below), past the runner's checks here
+             g.a.cold(false);
+-            g.a.cmp_imm(9, bytes);
+-            if probe_ok {
+-                g.a.b_cond(AC::Hs, on);
+-                g.a.movz(STOPI, 1, 0);
+-            } else {
+-                g.a.b_cond(AC::Lo, stop);
+-            }
+-            g.a.bind(on);
+-            g.a.ldr(9, CPU, off_stop_io());
+-            g.a.cbnz(9, stop);
+-            g.a.add_imm(9, DONE, crate::STRETCH_ROOM);
+-            g.a.cmp(9, LIMIT);
+-            g.a.b_cond(AC::Lo, go);
+-        }
+-        g.a.bind(stop);
+-        g.exit_imm(pc0, 0);
+-        g.a.bind(go);
+-    }
+-    // the whole prefix must fit the call's limit, else back to Rust before running any of it
+-    {
+-        let exhausted = g.a.label();
+-        g.a.add_imm(9, DONE, insns(ops) + then.len() as u32);
+-        g.a.cmp(9, LIMIT);
+-        g.a.b_cond(AC::Hi, exhausted);
+-        g.a.cold(true);
+-        g.a.bind(exhausted);
+-        g.exit_imm(pc0, 0);
+-        g.a.cold(false);
+-    }
++        } else {
++            // A partial prefix must let the runner establish its boundary.
++            g.a.b(stop);
++        }
++    }
++    g.a.bind(check);
++    g.a.add_imm(9, DONE, cost);
++    g.a.cmp(9, LIMIT);
++    let short = tail.map(|_| g.a.label()).unwrap_or(stop);
++    g.a.b_cond(AC::Hi, short);
++    g.a.cold(true);
++    if let Some(start) = tail {
++        g.a.bind(short);
++        // Keep the entry and probe contracts. A zero budget, including
++        // the last jump in a predicated body, cannot run a single op.
++        g.a.cbz(DONE, stop);
++        g.a.cbnz(KEEP2, stop);
++        g.a.subs(STOPI, LIMIT, DONE);
++        g.a.b_cond(AC::Hi, start);
++    }
++    g.a.bind(stop);
++    g.exit_imm(pc0, 0);
++    g.a.cold(false);
++    g.a.bind(run);
+
+     if let Some(guard) = guard {
+         let valid = g.a.label();
+@@ -2600,7 +2701,7 @@
+         g.a.cold(false);
+         g.a.bind(valid);
+     }
+-    if let Some(l) = probe_l {
++    if let Some(l) = probe_l.filter(|_| deferred) {
+         g.a.cbnz(STOPI, l);
+     }
+
+@@ -2613,7 +2714,7 @@
+         g.a.bind(l);
+         g.rc = RegCache::default();
+         g.probe_copy = Some(insns(ops));
+-        let start = g.a.label();
++        let start = tail.unwrap_or_else(|| g.a.label());
+         let mut q = pc0;
+         let mut offset = 0;
+         for (i, op) in ops.iter().enumerate() {
+@@ -2708,6 +2809,137 @@
+         for _ in 0..HOT { j.entry::<Memory>(id, ops, &[], None, pc, mem, true, false); }
+         j.entry::<Memory>(id, ops, &[], None, pc, mem, true, false).unwrap().code
+     }
++    #[cfg(target_arch = "aarch64")]
++    #[test]
++    fn cpu1_chain_carry_flags_and_aliases_match_interpreter() {
++        use Fast::*;
++        let mut bus = Memory::new();
++        let mem = bus.jit_mem().unwrap();
++        let mut jit = Jit::new(false).unwrap();
++        jit.stops = true;
++        let pc = 0x0200_0100;
++        let values = [0, 1, 0x7fff_ffff, 0x8000_0000, 0xffff_ffff, 0x55aa_1122];
++        let mut id = 0;
++        for low in [A4 { d: 0, s: 1, op: Op::Add, rk: 0, rv: 2 },
++                    Alu2 { d: 0, b: 2, op: Op::Sub },
++                    Alu3 { d: 0, a: 1, b: 2, op: Op::RSub }] {
++            for sub in [false, true] {
++                for gap in [false, true] {
++                    let mut ops = vec![BOp { careful: true, ..op(low) }];
++                    // A separate high half must reload the carry. The
++                    // min/max in between overwrites ARM compare flags.
++                    if gap { ops.push(op(MinMax { d: 6, a: 1, b: 2, kind: 1 })); }
++                    ops.push(op(AddC { d: 3, a: 3, b: if gap { 0 } else { 4 }, sub }));
++                    let code = hot(&mut jit, id, pc, &ops, &mem);
++                    id += 1;
++                    let mut got = Cpu::new(pc);
++                    let mut expected = Cpu::new(pc);
++                    for x in values {
++                        for y in values {
++                            for z in values {
++                                got.regs[..5].copy_from_slice(&[x, x, y, z, x]);
++                                got.flags = 15;
++                                expected.regs = got.regs;
++                                expected.flags = got.flags;
++                                for o in &ops { expected.exec_fast(&mut bus, o.fast, 0); }
++                                let n = ops.len() as u32;
++                                let k = unsafe { run(code, &mut got, &mut bus, &mem, 0, n, false) }.0;
++                                assert_eq!((k, got.pc), (n, pc + n * 2));
++                                assert_eq!((got.regs, got.flags), (expected.regs, expected.flags));
++                            }
++                        }
++                    }
++                }
++            }
++        }
++        let head = BOp { pair_head: true, careful: true, ..op(Alu2 { d: 0, b: 1, op: Op::Add }) };
++        assert!(live_sum(&head).is_none());
++    }
++
++    #[cfg(target_arch = "aarch64")]
++    #[test]
++    fn cpu1_chain_observable_carry_at_interior_probe() {
++        use Fast::*;
++        let mut bus = Memory::new();
++        let mem = bus.jit_mem().unwrap();
++        let mut jit = Jit::new(false).unwrap();
++        jit.stops = true;
++        let pc = 0x0200_0100;
++        let from = hot(&mut jit, 0, pc - 2, &[op(Goto { target: pc })], &mem);
++        let low = BOp { careful: true, ..op(Alu2 { d: 0, b: 1, op: Op::Add }) };
++        let ops = [low, op(AddC { d: 2, a: 2, b: 3, sub: false })];
++        hot(&mut jit, 1, pc, &ops, &mem);
++        let mut cpu = Cpu::new(pc - 2);
++        let (_, slot, _) = unsafe { run(from, &mut cpu, &mut bus, &mem, 0, 100, false) };
++        assert!(!slot.is_null());
++        unsafe { link(slot, jit.body(1).unwrap()); }
++        cpu.stop_pc = pc + 2;
++        cpu.regs[..4].copy_from_slice(&[u32::MAX, 1, 2, 3]);
++        cpu.probe[..4].copy_from_slice(&[0, 1, 2, 3]);
++        let n = unsafe { run(from, &mut cpu, &mut bus, &mem, 0, 100, false) }.0;
++        assert_eq!((n, cpu.pc, cpu.regs[2], cpu.flags), (2, pc + 2, 2, crate::F_C | crate::F_Z));
++    }
++
++    #[cfg(target_arch = "aarch64")]
++    #[test]
++    fn cpu1_chain_busy_tail_respects_every_budget_and_probe() {
++        let mut bus = Memory::new();
++        let mem = bus.jit_mem().unwrap();
++        let mut jit = Jit::new(false).unwrap();
++        jit.stops = true;
++        let pc = 0x0200_0100;
++        let from = hot(&mut jit, 0, pc - 2, &[op(Fast::Goto { target: pc })], &mem);
++        let ops = [op(Fast::AddRI { d: 0, s: 0, v: 1 }); 32];
++        hot(&mut jit, 1, pc, &ops, &mem);
++        let mut cpu = Cpu::new(pc - 2);
++        let (_, slot, _) = unsafe { run(from, &mut cpu, &mut bus, &mem, 0, 100, false) };
++        assert!(!slot.is_null());
++        unsafe { link(slot, jit.body(1).unwrap()); }
++        for at in 0..=32 {
++            cpu.regs[0] = u32::MAX;
++            cpu.stop_pc = 0;
++            let n = unsafe { run(from, &mut cpu, &mut bus, &mem, 0, at + 1, false) }.0;
++            assert_eq!((n, cpu.pc, cpu.regs[0]), (at + 1, pc + 2 * at, at.wrapping_sub(1)));
++            if at == 0 || at == 32 { continue; }
++            // The 32-op decode limit must not end a new call started
++            // at the interior PC. Hand it back exactly at that boundary.
++            cpu.stop_pc = pc + 2 * at;
++            cpu.regs[0] = 0;
++            let n = unsafe { run(from, &mut cpu, &mut bus, &mem, 0, 100, false) }.0;
++            assert_eq!((n, cpu.pc, cpu.regs[0]), (at + 1, cpu.stop_pc, at));
++        }
++    }
++
++    #[cfg(target_arch = "aarch64")]
++    #[test]
++    fn cpu1_chain_tail_leaves_before_a_pair_or_after_mmio() {
++        let mut bus = Memory::new();
++        let mem = bus.jit_mem().unwrap();
++        let mut jit = Jit::new(false).unwrap();
++        jit.stops = true;
++        let pc = 0x0200_0100;
++        let mut cpu = Cpu::new(0);
++        let pair = [BOp { pair_head: true, glue: true, ..op(Fast::MovI { d: 0, v: 1 }) },
++                    op(Fast::MovI { d: 1, v: 2 }), op(Fast::Nop)];
++        let io = [op(Fast::LdW { d: 0, b: 3, off: 0 }), op(Fast::MovI { d: 1, v: 9 }), op(Fast::Nop)];
++        for (id, ops) in [pair, io].into_iter().enumerate() {
++            let from = hot(&mut jit, id * 2, pc - 2, &[op(Fast::Goto { target: pc })], &mem);
++            hot(&mut jit, id * 2 + 1, pc, &ops, &mem);
++            let (_, slot, _) = unsafe { run(from, &mut cpu, &mut bus, &mem, 0, 100, false) };
++            assert!(!slot.is_null());
++            unsafe { link(slot, jit.body(id * 2 + 1).unwrap()); }
++            cpu.regs[3] = MMIO;
++            bus.mmio = 42;
++            bus.due_on_mmio = true;
++            let n = unsafe { run(from, &mut cpu, &mut bus, &mem, 0, 3, false) }.0;
++            if id == 0 {
++                assert_eq!((n, cpu.pc, cpu.regs[0], cpu.regs[1]), (1, pc, 0, 0));
++            } else {
++                assert_eq!((n, cpu.pc, cpu.regs[0], cpu.regs[1]), (2, pc + 2, 42, 0));
++            }
++        }
++    }
++
+     #[cfg(target_arch = "aarch64")]
+     #[test]
+     fn dsp_mac_keeps_aliases_and_instruction_count() {
+--- a/fm1-core/src/lib.rs
++++ b/fm1-core/src/lib.rs
+@@ -986,8 +986,15 @@
+                         // (inside a construct: this prefix and no further, so no chaining on)
+                         let cap = if inside { (limit - n).min(insns) } else if open { budget - n } else { limit - n };
+                         let entry = pc;
+-                        // SAFETY: code was compiled for this bus type and memory map
+-                        let (k, slot, stop) = unsafe { jit::run(code, self, bus, &mem, extra, cap, inside) };
++                        // The native prefix cannot retire anything when it exceeds
++                        // this exact cap. Interpret the tail directly. Keep profiled
++                        // attempts observable and leave device tick checks in run.
++                        let (k, slot, stop) = if cap < insns && self.stop_checks && !self.profile {
++                            (0, std::ptr::null_mut(), false)
++                        } else {
++                            // SAFETY: code was compiled for this bus type and memory map
++                            unsafe { jit::run(code, self, bus, &mem, extra, cap, inside) }
++                        };
+                         if self.profile { self.jit_entries += 1; self.jit_insns += k as u64; }
+                         if k > 0 {
+                             n += k;

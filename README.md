@@ -12,7 +12,7 @@ a different firmware or add several .fwsc files at once. See the
 ## Raspberry Pi 4B
 
 See [Live audio](docs/LIVE.md) for the Cortex-A72 build and
-[DSP arithmetic measurements](docs/PI4-MATH.md) for per-firmware profiles,
+[CPU1 JIT measurements](docs/PI4-CHAIN.md) for per-firmware profiles,
 audio equivalence tests and real-time results.
 
 ## Play in RackForge Desktop

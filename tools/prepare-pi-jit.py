@@ -17,6 +17,7 @@ DSP = ROOT / "tools/pi4-dsp.patch"
 PARALLEL = ROOT / "tools/pi4-parallel.patch"
 DUAL = ROOT / "tools/pi4-dual.patch"
 MATH = ROOT / "tools/pi4-math.patch"
+CHAIN = ROOT / "tools/pi4-chain.patch"
 
 
 def run(*cmd):
@@ -34,7 +35,7 @@ def prepare():
             raise RuntimeError(f"{name} changed. Review the Pi patches against the new revision.")
         packages.append(pkg)
     patches = [p.read_bytes().replace(b"\r\n", b"\n")
-               for p in (PATCH, SYNC, DSP, PARALLEL, DUAL, MATH)]
+               for p in (PATCH, SYNC, DSP, PARALLEL, DUAL, MATH, CHAIN)]
     key = hashlib.sha256(REV.encode() + b"".join(patches) + Path(__file__).read_bytes()).hexdigest()[:16]
     dest = ROOT / "target" / ("fm1-pi-" + key)
     if not dest.is_dir():
