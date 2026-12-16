@@ -8,7 +8,7 @@ use std::{ffi::c_void, fs::File, io::Read, slice, sync::Arc};
 use stream::{Stream, Warmup};
 
 const DESCRIPTION: &[u8] =
-    br#"{"schema_version":1,"id":"org.rackforge.rffm1","version":"0.3.5","state_version":1}"#;
+    br#"{"schema_version":1,"id":"org.rackforge.rffm1","version":"0.3.6","state_version":1}"#;
 include!(concat!(env!("OUT_DIR"), "/defaults.rs"));
 const SCHEMA: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/parameters.json"));
 const CATALOG:&[u8]=br#"{"schema_version":1,"banks":[{"id":"factory","name":"Firmware","order":0}],"presets":[{"id":"felucca","name":"Felucca 1.8.5","bank":"factory","category":"Groovebox","order":0,"tags":[]}]}"#;
@@ -124,6 +124,18 @@ fn pi4_profile(sha: &str) -> (Warmup, u8, u32) {
         // Skiff
         "a1823a4dc42b130fb7b29272fc093610a21dca7dead790c1bfa387c8852a1d8e" => {
             (Warmup::ChordAndNote, 22, 52)
+        }
+        // FRASIL
+        "957e9ee83e6293a7b2f85809350ab625db9e69e7602c0eb921c5436a18f05703" => {
+            (Warmup::ChordAndNote, 26, 78)
+        }
+        // AMB-1
+        "e914a867ca9a817830cfb364d375ec5870a0edb68b542570840e8a327fe022c9" => {
+            (Warmup::None, 18, 90)
+        }
+        // Mutable Dreams
+        "732081bd3a85aa4b631b1706f66cb60832e943bfd8c305108fc7dee1d077dab2" => {
+            (Warmup::ChordAndNote, 28, 69)
         }
         _ => (Warmup::None, DEFAULT_LEAD, DEFAULT_MHZ),
     }
@@ -489,6 +501,9 @@ mod tests {
                 "SLOOP" => (Warmup::ChordAndNote, 22, 40),
                 "JIANT FM" => (Warmup::ChordAndNote, 32, 40),
                 "Skiff" => (Warmup::ChordAndNote, 22, 52),
+                "FRASIL" => (Warmup::ChordAndNote, 26, 78),
+                "AMB-1" => (Warmup::None, 18, 90),
+                "Mutable Dreams" => (Warmup::ChordAndNote, 28, 69),
                 _ => fallback,
             };
             if expected != fallback {
@@ -515,7 +530,7 @@ mod tests {
             let same_display_id = format!("{}{}", &sha[..8], "0".repeat(56));
             assert_eq!(pi4_profile(&same_display_id), fallback);
         }
-        assert_eq!(matched, 6);
+        assert_eq!(matched, 9);
     }
 
     #[test]

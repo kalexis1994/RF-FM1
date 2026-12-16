@@ -2,9 +2,9 @@
 
 ## Raspberry Pi 4 Model B
 
-Use [0.3.5 ARM64 JIT measurements](PI4-JIT.md) for the current profiles.
-Earlier measurements are available for [0.3.4](PI4-PROFILES.md) and
-[0.3.3](PI4-FIRMWARE.md).
+Use [0.3.6 ARM64 JIT measurements](PI4-CORAL.md) for the current profiles
+and the limits of CoralFlower playback. Earlier measurements are available
+for [0.3.5](PI4-JIT.md), [0.3.4](PI4-PROFILES.md) and [0.3.3](PI4-FIRMWARE.md).
 
 The Pi build script enables the Cortex-A72 JIT changes and tuned defaults.
 A fresh instance selects its profile by the full firmware SHA-256.
@@ -31,7 +31,7 @@ rustup target add aarch64-unknown-linux-gnu
 ~~~
 
 If several RackForge builds are present, pass `-Store` to select the
-matching packager. The 0.3.5 measurements used
+matching packager. The 0.3.6 measurements used
 `../rackforge/target/rf-fm1-ui/release/rackforge-store.exe`.
 
 The script applies the local ARM64 patch under the ignored target directory.

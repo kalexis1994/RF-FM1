@@ -191,6 +191,8 @@ if __name__ == '__main__':
     parser.add_argument('--stress', type=int, default=8)
     parser.add_argument('--pcm-hash', action='store_true', help='Hash post-ready stereo PCM for regression tests')
     parser.add_argument('--no-panel', action='store_true')
+    parser.add_argument('--require-clean', action='store_true',
+                        help='Fail after all runs on missing signal, incomplete blocks, DMA warnings or MIDI drops')
     parser.add_argument('names', nargs='*')
     args = parser.parse_args()
     if args.notes < 0 or args.stress < 1 or args.interval < 1:
@@ -204,5 +206,11 @@ if __name__ == '__main__':
     unknown = set(args.names) - entries.keys()
     if unknown:
         parser.error(f'Unknown firmware {sorted(unknown)}. Choose from {list(entries)}')
+    failed = []
     for name in args.names or list(entries):
-        print(json.dumps(run(lib, args, entries[name])), flush=True)
+        result = run(lib, args, entries[name])
+        print(json.dumps(result), flush=True)
+        if args.require_clean and (not result['peak'] or result['gaps'] or result['dma'] or result['dropped']):
+            failed.append(name)
+    if failed:
+        raise SystemExit(f"Playback check failed for {', '.join(failed)}")
