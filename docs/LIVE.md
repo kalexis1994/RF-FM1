@@ -2,9 +2,10 @@
 
 ## Raspberry Pi 4 Model B
 
-See [0.3.14 CPU0 and audio queue measurements](PI4-QUEUE.md) for the current
+See [0.3.15 voice and decoder measurements](PI4-VOICES.md) for the current
 CoralFlower results and [0.3.6 firmware profiles](PI4-CORAL.md) for the
-nine tuned defaults. See also [0.3.13 CPU1 slice measurements](PI4-SLICE.md),
+nine tuned defaults. See also [0.3.14 CPU0 and audio queue measurements](PI4-QUEUE.md),
+[0.3.13 CPU1 slice measurements](PI4-SLICE.md),
 [0.3.12 CPU1 JIT measurements](PI4-CHAIN.md),
 [0.3.11 DSP arithmetic measurements](PI4-MATH.md),
 [0.3.10 concurrent CPU measurements](PI4-DUAL.md),
@@ -15,7 +16,9 @@ nine tuned defaults. See also [0.3.13 CPU1 slice measurements](PI4-SLICE.md),
 
 The Pi build script enables the Cortex-A72 JIT changes and tuned defaults.
 A fresh instance selects its profile by the full firmware SHA-256.
-Other images retain the 20 ms / 45 MHz fallback. Explicit controls or
+CoralFlower 8.0.2 has an experimental 54 MHz / 28 ms profile. It plays
+and releases a muted note during loading. Dense chords can still cause
+dropouts. Other images retain the 20 ms / 45 MHz fallback. Explicit controls or
 restored state take precedence. Clock resolution is 1 MHz within the
 original 40–240 MHz range.
 
@@ -38,11 +41,11 @@ rustup target add aarch64-unknown-linux-gnu
 ~~~
 
 If several RackForge builds are present, pass `-Store` to select the
-matching packager. The 0.3.14 measurements used
+matching packager. The 0.3.15 measurements used
 `../rackforge/target/rf-fm1-ui/release/rackforge-store.exe`.
 
-The script applies the ARM64 JIT, DSP and CPU scheduling patches to local
-copies of fm1-core and fm1-soc under the ignored target directory.
+The script applies the decoder, ARM64 JIT, DSP and CPU scheduling patches
+to local copies of fm1-isa, fm1-core and fm1-soc under the ignored target directory.
 Cargo uses these copies for this build only.
 Use the optional switch `-UpstreamJit` to rebuild with the original JIT
 and 0.3.4 defaults. A plain Cargo build also uses the original core.

@@ -1,4 +1,4 @@
-"""Prepare the pinned fm1-core and fm1-soc for a Cargo path override, outside Cargo's cache."""
+"""Prepare the pinned FM-1 emulator crates for a Cargo path override, outside Cargo's cache."""
 import hashlib
 import io
 import json
@@ -20,6 +20,7 @@ MATH = ROOT / "tools/pi4-math.patch"
 CHAIN = ROOT / "tools/pi4-chain.patch"
 SLICE = ROOT / "tools/pi4-slice.patch"
 QUEUE = ROOT / "tools/pi4-queue.patch"
+VOICES = ROOT / "tools/pi4-voices.patch"
 
 
 def run(*cmd):
@@ -31,13 +32,13 @@ def prepare():
     metadata = json.loads(run("cargo", "metadata", "--locked", "--format-version", "1",
                               "--filter-platform", TARGET))
     packages = []
-    for name in ("fm1-core", "fm1-soc"):
+    for name in ("fm1-isa", "fm1-core", "fm1-soc"):
         pkg, = [p for p in metadata["packages"] if p["name"] == name]
         if pkg["source"] != f"git+{GIT}?rev={REV}#{REV}":
             raise RuntimeError(f"{name} changed. Review the Pi patches against the new revision.")
         packages.append(pkg)
     patches = [p.read_bytes().replace(b"\r\n", b"\n")
-               for p in (PATCH, SYNC, DSP, PARALLEL, DUAL, MATH, CHAIN, SLICE, QUEUE)]
+               for p in (PATCH, SYNC, DSP, PARALLEL, DUAL, MATH, CHAIN, SLICE, QUEUE, VOICES)]
     key = hashlib.sha256(REV.encode() + b"".join(patches) + Path(__file__).read_bytes()).hexdigest()[:16]
     dest = ROOT / "target" / ("fm1-pi-" + key)
     if not dest.is_dir():
@@ -47,9 +48,10 @@ def prepare():
             stage.mkdir()
             (stage / "Cargo.toml").write_text(
                 # Only standalone emulator tests use this workspace patch.
-                # The plugin overrides both crates through Cargo paths.
-                '[workspace]\nresolver = "2"\nmembers = ["fm1-core", "fm1-soc"]\n'
-                f'[patch."{GIT}"]\nfm1-core = {{ path = "fm1-core" }}\n', encoding="utf-8")
+                # The plugin overrides all three crates through Cargo paths.
+                '[workspace]\nresolver = "2"\nmembers = ["fm1-isa", "fm1-core", "fm1-soc"]\n'
+                f'[patch."{GIT}"]\nfm1-core = {{ path = "fm1-core" }}\n'
+                'fm1-isa = { path = "fm1-isa" }\n', encoding="utf-8")
             for pkg in packages:
                 name = pkg["name"]
                 folder = stage / name
@@ -59,8 +61,8 @@ def prepare():
                     for item in archive.namelist():
                         if item == "build.rs" or (item.startswith("src/") and item.endswith(".rs")):
                             archive.extract(item, folder)
-                dep = "fm1-isa" if name == "fm1-core" else "fm1-core"
-                dependency = f'{dep} = {{ git = "{GIT}", rev = "{REV}" }}'
+                dep = {"fm1-core": "fm1-isa", "fm1-soc": "fm1-core"}.get(name)
+                dependency = f'{dep} = {{ git = "{GIT}", rev = "{REV}" }}' if dep else ""
                 manifest = f"""[package]
 name = "{name}"
 version = "{pkg['version']}"

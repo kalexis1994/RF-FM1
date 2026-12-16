@@ -8,7 +8,7 @@ use std::{ffi::c_void, fs::File, io::Read, slice, sync::Arc};
 use stream::{Stream, Warmup};
 
 const DESCRIPTION: &[u8] =
-    br#"{"schema_version":1,"id":"org.rackforge.rffm1","version":"0.3.14","state_version":1}"#;
+    br#"{"schema_version":1,"id":"org.rackforge.rffm1","version":"0.3.15","state_version":1}"#;
 include!(concat!(env!("OUT_DIR"), "/defaults.rs"));
 const SCHEMA: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/parameters.json"));
 const CATALOG:&[u8]=br#"{"schema_version":1,"banks":[{"id":"factory","name":"Firmware","order":0}],"presets":[{"id":"felucca","name":"Felucca 1.8.5","bank":"factory","category":"Groovebox","order":0,"tags":[]}]}"#;
@@ -103,6 +103,10 @@ pub unsafe extern "C" fn rackforge_plugin_validate_resource_v1(
 // Only exercise known builds. The 32-bit ID is for display, never for matching.
 fn pi4_profile(sha: &str) -> (Warmup, u8, u32) {
     match sha {
+        // CoralFlower 8.0.2 (experimental, dense chords can still underrun)
+        "73aa165f10e0340b53fe6d8b5b656b6e68ade46610bf0ef86aaabf9e91e594e1" => {
+            (Warmup::Note, 28, 54)
+        }
         // Felucca
         FIRMWARE_SHA => (Warmup::ChordAndNote, 12, 42),
         // FMini-1
@@ -503,6 +507,7 @@ mod tests {
                 "Skiff" => (Warmup::ChordAndNote, 22, 52),
                 "FRASIL" => (Warmup::ChordAndNote, 26, 78),
                 "AMB-1" => (Warmup::None, 18, 90),
+                "CoralFlower" => (Warmup::Note, 28, 54),
                 "Mutable Dreams" => (Warmup::ChordAndNote, 28, 69),
                 _ => fallback,
             };
@@ -530,7 +535,7 @@ mod tests {
             let same_display_id = format!("{}{}", &sha[..8], "0".repeat(56));
             assert_eq!(pi4_profile(&same_display_id), fallback);
         }
-        assert_eq!(matched, 9);
+        assert_eq!(matched, 10);
     }
 
     #[test]

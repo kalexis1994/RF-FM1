@@ -53,7 +53,7 @@ NATIVE = """count_slice!(careful, 1, entry, k);
 
 
 def prepare(source):
-    """Copy just the two Cargo overrides into an isolated diagnostic tree."""
+    """Copy just the Cargo overrides into an isolated diagnostic tree."""
     source = source.resolve()
     if source.parent != (ROOT / 'target').resolve() or not source.name.startswith('fm1-pi-'):
         raise ValueError('Use the tree printed by tools/prepare-pi-jit.py')
@@ -62,7 +62,7 @@ def prepare(source):
     if not dest.exists():
         with tempfile.TemporaryDirectory(dir=source.parent) as tmp:
             stage = Path(tmp) / 'counts'
-            for name in ('fm1-core', 'fm1-soc'):
+            for name in ('fm1-isa', 'fm1-core', 'fm1-soc'):
                 shutil.copytree(source / name, stage / name)
             shutil.copyfile(source / 'Cargo.toml', stage / 'Cargo.toml')
             path = stage / 'fm1-core/src/lib.rs'

@@ -118,7 +118,8 @@ def run(dll, args, item):
             time.sleep(step)
         ready = time.monotonic()
         period = round(args.interval / step)
-        beat = round(.24 / step)
+        beat = round(args.chord_ms / 1000 / step)
+        voicing = (0, 4, 7, 12)[:args.voices]
         first = round(.35 / step)
         stress = round(args.stress / step)
         pre = round(1.8 / step) if drums else period * args.notes
@@ -139,10 +140,10 @@ def run(dll, args, item):
                     block.count = 1
                 if k % beat in (0, beat - 2):
                     on = k % beat == 0
-                    for j, pitch in enumerate((0, 4, 7, 12)):
+                    for j, pitch in enumerate(voicing):
                         key = 48 + (k // beat) % 12 + pitch
                         batch[block.count + j] = Event(0, 3, (B * 3)(0x90 if on else 0x80, key, 100 if on else 0))
-                    block.count += 4
+                    block.count += len(voicing)
             elif not drums and offset in (first, first + round(.18 / step)):
                 on = offset == first
                 batch[0] = Event(frames // 3, 3, (B * 3)(0x90 if on else 0x80, 60, 100 if on else 0))
@@ -206,6 +207,8 @@ def run(dll, args, item):
         wall = time.monotonic() - wall_start
         cpu = worker_seconds() - cpu_start
         details = {}
+        if not drums and (args.chord_ms != 240 or args.voices != 4):
+            details.update(voices=args.voices, chord_ms=round(beat * step * 1000, 2))
         if args.no_bend and not drums:
             details['pitch_bend'] = False
         if args.gap_stats:
@@ -248,6 +251,10 @@ if __name__ == '__main__':
     parser.add_argument('--pcm-hash', action='store_true', help='Hash post-ready stereo PCM for regression tests')
     parser.add_argument('--gap-stats', action='store_true',
                         help='Group consecutive incomplete callbacks and report their duration')
+    parser.add_argument('--chord-ms', type=int, default=240, metavar='MS',
+                        help='Time between attacks, rounded to whole blocks (minimum 50 ms)')
+    parser.add_argument('--voices', type=int, default=4, choices=(1, 2, 3, 4),
+                        help='Simultaneous notes per attack in the stress section')
     parser.add_argument('--no-bend', action='store_true',
                         help='Play the same chords without continuous pitch bend')
     parser.add_argument('--no-panel', action='store_true')
@@ -257,6 +264,8 @@ if __name__ == '__main__':
                         help='Fail after all runs on missing signal, incomplete blocks, DMA warnings or MIDI drops')
     parser.add_argument('names', nargs='*')
     args = parser.parse_args()
+    if args.chord_ms < 50:
+        parser.error('The chord interval must leave room for the release')
     if args.notes < 0 or args.stress < 1 or args.interval < 1:
         parser.error('Invalid duration')
     lib = c.CDLL(str((args.package / 'lib/librf_fm1_plugin.so').resolve()))

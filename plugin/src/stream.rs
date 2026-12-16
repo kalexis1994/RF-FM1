@@ -134,6 +134,7 @@ pub enum Warmup {
     None,
     Chord,
     ChordAndNote,
+    Note,
     Drums,
 }
 
@@ -148,6 +149,12 @@ impl Warmup {
         let keys: &[u8] = match (self, i) {
             (Self::Chord | Self::ChordAndNote, 160 | 184) => &[48, 52, 55, 60],
             (Self::ChordAndNote, 235 | 253) => &[60],
+            (Self::Note, 160 | 178) => {
+                // Exercise one voice without changing the pitch wheel.
+                let status = if i == 160 { 0x90 } else { 0x80 };
+                ensure!(engine.send_midi(&[status, 60, 100]), "warmup MIDI overflow");
+                return Ok(());
+            }
             (Self::Drums, _) => {
                 // X0X 1.3.1 only. Enable step 1, play, stop and clear the
                 // same step again. No host control or save operation is sent.

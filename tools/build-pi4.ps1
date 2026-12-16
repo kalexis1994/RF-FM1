@@ -22,7 +22,7 @@ try {
     if (!$UpstreamJit) {
         $pi = py -3 "$PSScriptRoot/prepare-pi-jit.py"
         if ($LASTEXITCODE -or !$pi) { throw 'Could not prepare ARM64 JIT' }
-        $jitArgs = @('--config', ('paths=["' + $pi + '/fm1-core","' + $pi + '/fm1-soc"]'), '--features', 'rf-fm1-plugin/pi4-jit')
+        $jitArgs = @('--config', ('paths=["' + $pi + '/fm1-isa","' + $pi + '/fm1-core","' + $pi + '/fm1-soc"]'), '--features', 'rf-fm1-plugin/pi4-jit')
     }
     cargo build @jitArgs --locked --release --target aarch64-unknown-linux-gnu -p rf-fm1-plugin -p rf-fm1-lab -j 4
     if ($LASTEXITCODE) { throw 'RF-FM1 cross build failed' }

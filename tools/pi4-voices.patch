@@ -1,0 +1,133 @@
+--- a/fm1-isa/src/lib.rs
++++ b/fm1-isa/src/lib.rs
+@@ -233,8 +233,37 @@
+     }
+ }
+
++// Index bits 4..15 of the first halfword. Expand only the free bits
++// of each mask. Appending in ISA order preserves the sample tiebreak.
++// The pinned table has 11,010 candidates across 4,096 buckets.
++fn candidates(win: u64) -> &'static [&'static IsaEntry] {
++    type Buckets = Box<[Vec<&'static IsaEntry>]>;
++    static INDEX: std::sync::OnceLock<Buckets> = std::sync::OnceLock::new();
++    let buckets = INDEX.get_or_init(|| {
++        let mut table = vec![Vec::new(); 4096].into_boxed_slice();
++        for e in ISA {
++            let fixed = (e.match_ as usize >> 4) & 4095;
++            let free = (!(e.mask as usize) >> 4) & 4095;
++            let mut subset = free;
++            loop {
++                table[fixed | subset].push(e);
++                if subset == 0 { break; }
++                subset = (subset - 1) & free;
++            }
++        }
++        table
++    });
++    &buckets[(win as usize >> 4) & 4095]
++}
++
+ /// Decode from a zero-extended little-endian window of up to 6 bytes.
+ pub fn decode_win(win: u64, addr: u32) -> Result<Instruction, DecodeError> {
++    decode_with(win, addr, candidates(win).iter().copied())
++}
++
++fn decode_with(win: u64, addr: u32, entries: impl Iterator<Item = &'static IsaEntry>)
++    -> Result<Instruction, DecodeError>
++{
+     // the FPU first: its encodings never appear in the objdump corpora, and the float
+     // compares are the integer ones plus a flag bit the corpus masks may not pin down
+     for e in fpu::FPU.iter().chain(fpu::FLAG_BRANCH) {
+@@ -245,7 +274,7 @@
+     let mut best: Option<&'static IsaEntry> = None;
+     // a word a class's mask takes but `covers` does not: it changes nothing on an FM-1
+     let mut nothing = false;
+-    for e in generated_isa::ISA {
++    for e in entries {
+         if (win & e.mask) == e.match_ && !covers(e, win) {
+             nothing = true;
+         } else if (win & e.mask) == e.match_ {
+@@ -280,31 +309,11 @@
+     }
+ }
+
+-thread_local! {
+-    static DECODE_CACHE: std::cell::RefCell<std::collections::HashMap<u64, Option<&'static IsaEntry>>> =
+-        std::cell::RefCell::new(std::collections::HashMap::new());
+-}
+-
+-/// `decode_win` memoised on the window's low 6 bytes: the class only depends on those
+-/// (no mask reaches past them), and the scan over every class is the emulator's hot spot.
+-/// A caller's window may be longer (fm1-core's is 8 bytes): the bytes above belong to the
+-/// next instruction and are no part of the key, or every place an instruction stands in
+-/// would have a line of its own.
++/// The bounded index also handles repeated fetches. Avoid growing and
++/// rehashing a per-thread window cache when a new voice starts.
++#[inline]
+ pub fn decode_win_cached(win: u64, addr: u32) -> Result<Instruction, DecodeError> {
+-    let key = win & 0xffff_ffff_ffff;
+-    let hit = DECODE_CACHE.with(|c| c.borrow().get(&key).copied());
+-    let entry = match hit {
+-        Some(e) => e,
+-        None => {
+-            let e = decode_win(win, addr).ok().map(|i| i.entry);
+-            DECODE_CACHE.with(|c| c.borrow_mut().insert(key, e));
+-            e
+-        }
+-    };
+-    match entry {
+-        Some(entry) => Ok(Instruction { addr, raw: win, entry }),
+-        None => Err(DecodeError::UnknownInstruction { raw: win, addr }),
+-    }
++    decode_win(win, addr)
+ }
+
+ /// Decode from raw instruction bytes (up to 6).
+@@ -411,12 +420,12 @@
+     }
+
+     #[test]
+-    fn the_decode_cache_keys_on_the_six_bytes_a_class_can_see() {
++    fn the_index_preserves_each_full_fetch_window() {
+         // no class looks past them: a longer window's upper bytes are the next instruction's
+         for e in ISA.iter().chain(FPU).chain(FALLBACK) {
+             assert!(e.len <= 6 && e.mask >> 48 == 0, "{}", e.name);
+         }
+-        // `05 ff d9 41 f2 00`, a 6-byte branch, in three 8-byte windows: one cache line, each
++        // `05 ff d9 41 f2 00`, a 6-byte branch, in three 8-byte windows: one bucket, each
+         // answer with its own window
+         for up in [0u64, 0x1234, 0xffff] {
+             let win = 0x00f2_41d9_ff05 | up << 48;
+@@ -424,7 +433,31 @@
+             assert_eq!((i.raw, i.addr, i.len()), (win, 8, 6));
+             assert_eq!(i, plain);
+         }
+-        assert_eq!(DECODE_CACHE.with(|c| c.borrow().len()), 1);
++    }
++
++    #[test]
++    fn every_bucket_contains_exactly_the_compatible_classes_in_order() {
++        for key in 0..4096 {
++            let win = key << 4;
++            let mut bucket = candidates(win).iter();
++            for e in ISA {
++                if (win ^ e.match_) & e.mask & 0xfff0 == 0 {
++                    assert!(std::ptr::eq(*bucket.next().unwrap(), e));
++                }
++            }
++            assert!(bucket.next().is_none());
++        }
++    }
++
++    #[test]
++    fn indexed_and_linear_decode_agree() {
++        for win in ISA.iter().chain(FPU).chain(FALLBACK)
++            .flat_map(|e| e.samples.iter().copied())
++            .chain((0..=0xffff).map(|low| 0xa1b2_c3d4_e5f6_0000 | low))
++        {
++            let slow = decode_with(win, 42, ISA.iter()).ok();
++            assert_eq!(decode_win_cached(win, 42).ok(), slow, "{win:#x}");
++        }
+     }
+
+     #[test]

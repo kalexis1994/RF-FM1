@@ -12,7 +12,7 @@ a different firmware or add several .fwsc files at once. See the
 ## Raspberry Pi 4B
 
 See [Live audio](docs/LIVE.md) for the Cortex-A72 build and
-[CPU0 and audio queue measurements](docs/PI4-QUEUE.md) for per-firmware profiles,
+[Voice and decoder measurements](docs/PI4-VOICES.md) for per-firmware profiles,
 audio equivalence tests and real-time results.
 
 ## Play in RackForge Desktop

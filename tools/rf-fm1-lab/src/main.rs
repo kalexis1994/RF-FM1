@@ -3,17 +3,22 @@ use rf_fm1_engine::{Engine, Frame, MAX_PACKAGE_BYTES, RATE};
 use sha2::{Digest, Sha256};
 use std::{env, fs::File, io::Read, path::PathBuf, time::Instant};
 
-const USAGE: &str = "rf-fm1-lab PACKAGE.fwsc OUTPUT.wav [block=128] [channel=1, 0=silent input] [jit|interpreter] [mhz=240]";
+const USAGE: &str = "rf-fm1-lab PACKAGE.fwsc OUTPUT.wav [block=128] [channel=1, 0=silent input] [jit|interpreter] [mhz=240] [notes|chords]";
 
 fn main() -> Result<()> {
     let args: Vec<_> = env::args_os().skip(1).collect();
-    ensure!((2..=6).contains(&args.len()), USAGE);
+    ensure!((2..=7).contains(&args.len()), USAGE);
     let arg = |i: usize| args.get(i).and_then(|s| s.to_str());
     let block: usize = arg(2).unwrap_or("128").parse()?;
     let channel: u8 = arg(3).unwrap_or("1").parse()?;
     let mode = arg(4).unwrap_or("jit");
     ensure!(
         (16..=4096).contains(&block) && channel <= 16 && matches!(mode, "jit" | "interpreter"),
+        USAGE
+    );
+    let score = arg(6).unwrap_or("notes");
+    ensure!(
+        score == "notes" || (score == "chords" && channel > 0),
         USAGE
     );
     let output = PathBuf::from(&args[1]);
@@ -30,7 +35,17 @@ fn main() -> Result<()> {
     let before = engine.instruction_counts();
 
     // One deterministic MIDI score, independent of render block boundaries.
-    if channel > 0 {
+    if score == "chords" {
+        // Identical attacks and releases even if a render falls behind.
+        for i in 0..16 {
+            let at = 100 + i * 240;
+            let root = 48 + (i % 12) as u8;
+            for offset in [0, 4, 7, 12] {
+                engine.schedule_note(at, channel, root + offset, 100)?;
+                engine.schedule_note(at + 229, channel, root + offset, 0)?;
+            }
+        }
+    } else if channel > 0 {
         for (i, note) in [60, 64, 67, 72, 67, 64, 60].into_iter().enumerate() {
             let at = 100 + i as u32 * 500;
             engine.schedule_note(at, channel, note, 100)?;
