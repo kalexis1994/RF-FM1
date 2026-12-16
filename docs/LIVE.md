@@ -2,9 +2,10 @@
 
 ## Raspberry Pi 4 Model B
 
-See [0.3.8 DSP and worker measurements](PI4-DSP.md) for the current
+See [0.3.9 parallel DSP measurements](PI4-PARALLEL.md) for the current
 CoralFlower results and [0.3.6 firmware profiles](PI4-CORAL.md) for the
-nine tuned defaults. See also the [0.3.7 CPU synchronization results](PI4-SYNC.md),
+nine tuned defaults. See also [0.3.8 DSP and worker measurements](PI4-DSP.md),
+[0.3.7 CPU synchronization results](PI4-SYNC.md),
 [0.3.5](PI4-JIT.md), [0.3.4](PI4-PROFILES.md) and [0.3.3](PI4-FIRMWARE.md).
 
 The Pi build script enables the Cortex-A72 JIT changes and tuned defaults.
@@ -32,10 +33,10 @@ rustup target add aarch64-unknown-linux-gnu
 ~~~
 
 If several RackForge builds are present, pass `-Store` to select the
-matching packager. The 0.3.8 measurements used
+matching packager. The 0.3.9 measurements used
 `../rackforge/target/rf-fm1-ui/release/rackforge-store.exe`.
 
-The script applies the ARM64 JIT, CPU synchronization and DSP patches to local
+The script applies the ARM64 JIT, CPU synchronization and both DSP patches to local
 copies of fm1-core and fm1-soc under the ignored target directory.
 Cargo uses these copies for this build only.
 Use the optional switch `-UpstreamJit` to rebuild with the original JIT
@@ -93,11 +94,15 @@ enables one step, starts and stops transport and clears the step. Unknown
 images receive no synthetic input. Changing the clock restarts the firmware.
 Save or release notes before changing it. All MIDI channels map to part one.
 
-The audio callback copies stereo frames from a bounded queue. It wakes
+The audio callback reads stereo frames from a bounded queue. It wakes
 the producer once per block. The producer schedules incoming MIDI at the
 requested lead plus its sample offset, renders batches of up to 64 frames,
 and parks when the queue is full. The minimum effective target is one
-host block. The worker owns the machine, JIT and linear resampler.
+host block. The render worker owns the machine and tracks the source phase.
+In the Pi build each queue entry contains two stereo source frames and the
+phase. The callback interpolates the output sample while the producer
+can emulate the next batch. Other builds queue the interpolated samples.
+The optional stereo mix helpers operate on private copies of guest data.
 A separate worker handles panel compression and publication. At most
 one snapshot can be in flight. A slow reader can miss display updates.
 

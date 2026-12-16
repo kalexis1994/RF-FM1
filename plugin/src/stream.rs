@@ -1,4 +1,4 @@
-//! Only the worker touches emulator memory, the JIT and the resampler.
+//! Only the worker touches emulator memory, the JIT and the source phase.
 use crate::panel::{Action, Panel, Sink};
 use anyhow::{Result, ensure};
 use rackforge_plugin_api::abi::MidiEventV1;
@@ -33,7 +33,43 @@ struct Message {
     data: [u8; 3],
     len: usize,
 }
-type Sample = (u32, Stereo);
+// On the Pi the existing SPSC queue separates emulation from the
+// final interpolation. The host gets all operands by value. It never
+// locks, polls the emulator, advances its clock or reads past MIDI.
+#[derive(Clone, Copy, Default)]
+struct Interpolation {
+    pair: [[i16; 2]; 2],
+    phase: u32,
+}
+
+impl Interpolation {
+    #[inline]
+    fn stereo(self, rate: u32) -> Stereo {
+        let t = self.phase as f32 / rate as f32;
+        std::array::from_fn(|ch| {
+            let a = self.pair[0][ch] as f32;
+            (a + t * (self.pair[1][ch] as f32 - a)) / 32768.
+        })
+    }
+}
+
+#[cfg(feature = "pi4-jit")]
+type Payload = Interpolation;
+#[cfg(not(feature = "pi4-jit"))]
+type Payload = Stereo;
+type Sample = (u32, Payload);
+
+#[inline]
+fn finish(frame: Payload, _rate: u32) -> Stereo {
+    #[cfg(feature = "pi4-jit")]
+    {
+        frame.stereo(_rate)
+    }
+    #[cfg(not(feature = "pi4-jit"))]
+    {
+        frame
+    }
+}
 
 struct Resampler {
     rate: u32,
@@ -62,12 +98,19 @@ impl Resampler {
                 self.pair[1] = source[cursor];
                 cursor += 1;
             }
-            let t = self.phase as f32 / self.rate as f32;
+            let sample = Interpolation {
+                pair: self.pair,
+                phase: self.phase,
+            };
             self.phase += RATE as u32;
-            *dst = std::array::from_fn(|ch| {
-                let a = self.pair[0][ch] as f32;
-                (a + t * (self.pair[1][ch] as f32 - a)) / 32768.
-            });
+            #[cfg(feature = "pi4-jit")]
+            {
+                *dst = sample;
+            }
+            #[cfg(not(feature = "pi4-jit"))]
+            {
+                *dst = sample.stereo(self.rate);
+            }
         }
         debug_assert_eq!(cursor, count as usize);
         Ok(())
@@ -209,7 +252,7 @@ fn worker(
             }
             let _ = events.pop();
         }
-        let mut batch = [(epoch, [0.; 2]); BURST];
+        let mut batch = [(epoch, Payload::default()); BURST];
         resampler.render(&mut batch[..n], |src| machine.render(src))?;
         let (_, remainder) = audio.push_partial_slice(&batch[..n]);
         ensure!(remainder.is_empty(), "audio queue overflow");
@@ -471,7 +514,7 @@ impl Stream {
         if let Ok(chunk) = self.audio.read_chunk(available) {
             let (left, right) = chunk.as_slices();
             for (dst, (_, frame)) in output.iter_mut().zip(left.iter().chain(right)) {
-                *dst = *frame;
+                *dst = finish(*frame, self.rate);
             }
             chunk.commit_all();
         } else {
@@ -539,7 +582,7 @@ mod tests {
                 phase: 0,
                 pair: [sample(0), sample(1)],
             };
-            let mut batch = [(9, [0.; 2]); BURST];
+            let mut batch = [(9, Payload::default()); BURST];
             let mut cursor = 2;
             let mut phase = 0;
             let mut next = 2;
@@ -568,7 +611,7 @@ mod tests {
                         let a = sample(next - 2)[ch] as f32;
                         (a + t * (sample(next - 1)[ch] as f32 - a)) / 32768.
                     });
-                    assert_eq!(frame, expected);
+                    assert_eq!(finish(frame, rate), expected);
                 }
                 assert_eq!((cursor, r.phase), (next, phase));
             }
