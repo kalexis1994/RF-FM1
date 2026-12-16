@@ -41,24 +41,88 @@ struct Resampler {
     pair: [[i16; 2]; 2],
 }
 impl Resampler {
-    fn next(&mut self, engine: &mut Engine) -> Result<Stereo> {
-        while self.phase >= self.rate {
-            self.phase -= self.rate;
-            self.pair[0] = self.pair[1];
-            engine.render(&mut self.pair[1..])?;
+    fn render(
+        &mut self,
+        out: &mut [Sample],
+        fill: impl FnOnce(&mut [[i16; 2]]) -> Result<()>,
+    ) -> Result<()> {
+        if out.is_empty() {
+            return Ok(());
         }
-        let t = self.phase as f32 / self.rate as f32;
-        self.phase += RATE as u32;
-        Ok(std::array::from_fn(|ch| {
-            let a = self.pair[0][ch] as f32;
-            (a + t * (self.pair[1][ch] as f32 - a)) / 32768.
-        }))
+        // Request exactly the source samples needed up to the next event.
+        // At the minimum host rate there can be two source samples per frame.
+        let mut source = [[0; 2]; 2 * BURST];
+        let count = (self.phase + RATE as u32 * (out.len() as u32 - 1)) / self.rate;
+        fill(&mut source[..count as usize])?;
+        let mut cursor = 0;
+        for (_, dst) in out {
+            while self.phase >= self.rate {
+                self.phase -= self.rate;
+                self.pair[0] = self.pair[1];
+                self.pair[1] = source[cursor];
+                cursor += 1;
+            }
+            let t = self.phase as f32 / self.rate as f32;
+            self.phase += RATE as u32;
+            *dst = std::array::from_fn(|ch| {
+                let a = self.pair[0][ch] as f32;
+                (a + t * (self.pair[1][ch] as f32 - a)) / 32768.
+            });
+        }
+        debug_assert_eq!(cursor, count as usize);
+        Ok(())
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Warmup {
+    None,
+    Chord,
+    ChordAndNote,
+    Drums,
+}
+
+impl Warmup {
+    // Ten milliseconds of guest time per tick. Let the effects tails drain
+    // before making the first samples available to the host.
+    fn ticks(self) -> u32 {
+        if self == Self::ChordAndNote { 580 } else { 430 }
+    }
+
+    fn tick(self, engine: &mut Engine, i: u32) -> Result<()> {
+        let keys: &[u8] = match (self, i) {
+            (Self::Chord | Self::ChordAndNote, 160 | 184) => &[48, 52, 55, 60],
+            (Self::ChordAndNote, 235 | 253) => &[60],
+            (Self::Drums, _) => {
+                // X0X 1.3.1 only. Enable step 1, play, stop and clear the
+                // same step again. No host control or save operation is sent.
+                match i {
+                    160 | 285 => engine.panel_key(14, true, 100),
+                    172 | 297 => engine.panel_key(14, false, 0),
+                    200 | 252 => engine.panel_key(12, true, 100),
+                    212 | 264 => engine.panel_key(12, false, 0),
+                    _ => (),
+                }
+                return Ok(());
+            }
+            _ => return Ok(()),
+        };
+        let (status, bend) = if matches!(i, 160 | 235) {
+            (0x90, 68)
+        } else {
+            (0x80, 64)
+        };
+        for &key in keys {
+            ensure!(engine.send_midi(&[status, key, 96]), "warmup MIDI overflow");
+        }
+        ensure!(engine.send_midi(&[0xe0, 0, bend]), "warmup bend overflow");
+        Ok(())
     }
 }
 
 fn worker(
     fw: &[u8],
-    factory: bool,
+    warmup: Warmup,
     rate: u32,
     shared: &Shared,
     mut events: Consumer<Message>,
@@ -66,8 +130,7 @@ fn worker(
     mut actions: Consumer<Action>,
     sink: Option<Sink>,
 ) -> Result<()> {
-    let mut panel = Panel::default();
-    panel.sink = sink;
+    let mut panel = Panel::new(sink)?;
     let mut epoch = 0;
     let mut engine = None;
     let mut resampler = Resampler {
@@ -82,28 +145,19 @@ fn worker(
             shared.misses.store(0, Relaxed);
             let mut next = Engine::boot_at(fw, true, shared.clock.load(Acquire).into())?;
             let mut discard = [[0; 2]; 441];
-            // Exercise Felucca's voice allocation, pitch bend and release paths
+            // Exercise the known firmware's voice allocation, pitch bend and release paths
             // while the JIT can still compile without a playback deadline.
-            for i in 0..430 {
+            for i in 0..warmup.ticks() {
                 if shared.stop.load(Acquire) {
                     return Ok(());
                 }
                 if shared.epoch.load(Acquire) != request {
                     continue 'render;
                 }
-                if factory && (i == 160 || i == 184) {
-                    let status = if i == 160 { 0x90 } else { 0x80 };
-                    for key in [48, 52, 55, 60] {
-                        ensure!(next.send_midi(&[status, key, 96]), "warmup MIDI overflow");
-                    }
-                    ensure!(
-                        next.send_midi(&[0xe0, 0, if i == 160 { 68 } else { 64 }]),
-                        "warmup bend overflow"
-                    );
-                }
+                warmup.tick(&mut next, i)?;
                 next.render(&mut discard)?;
                 if i % 5 == 0 {
-                    shared.progress.store(1 + i * 98 / 430, Relaxed);
+                    shared.progress.store(1 + i * 98 / warmup.ticks(), Relaxed);
                 }
             }
             next.render(&mut resampler.pair)?;
@@ -156,9 +210,7 @@ fn worker(
             let _ = events.pop();
         }
         let mut batch = [(epoch, [0.; 2]); BURST];
-        for (_, dst) in &mut batch[..n] {
-            *dst = resampler.next(machine)?;
-        }
+        resampler.render(&mut batch[..n], |src| machine.render(src))?;
         let (_, remainder) = audio.push_partial_slice(&batch[..n]);
         ensure!(remainder.is_empty(), "audio queue overflow");
         produced += n as u64;
@@ -218,7 +270,7 @@ pub struct Stream {
 impl Stream {
     pub fn start(
         fw: Arc<[u8]>,
-        factory: bool,
+        warmup: Warmup,
         rate: u32,
         lead: u8,
         mhz: u32,
@@ -257,7 +309,7 @@ impl Stream {
                     }
                 }
                 let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                    worker(&fw, factory, rate, &state, rx, tx, ui, sink)
+                    worker(&fw, warmup, rate, &state, rx, tx, ui, sink)
                 }));
                 if !matches!(result, Ok(Ok(()))) {
                     state.failed.store(true, Release);
@@ -476,6 +528,53 @@ fn channel_message(e: &MidiEventV1) -> Option<([u8; 3], usize)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn batches_match_one_frame_at_a_time_without_reading_past_midi() {
+        fn sample(i: usize) -> [i16; 2] {
+            [(i * 811) as i16, (i * 997) as i16]
+        }
+        for rate in [22_050, 32_000, 44_100, 48_000, 88_200, 96_000, 192_000] {
+            let mut r = Resampler {
+                rate,
+                phase: 0,
+                pair: [sample(0), sample(1)],
+            };
+            let mut batch = [(9, [0.; 2]); BURST];
+            let mut cursor = 2;
+            let mut phase = 0;
+            let mut next = 2;
+            for n in [1, 0, 63, 4, 9, BURST, 2, 1, 48]
+                .into_iter()
+                .cycle()
+                .take(200)
+            {
+                r.render(&mut batch[..n], |src| {
+                    for dst in src {
+                        *dst = sample(cursor);
+                        cursor += 1;
+                    }
+                    Ok(())
+                })
+                .unwrap();
+                for &(epoch, frame) in &batch[..n] {
+                    assert_eq!(epoch, 9);
+                    while phase >= rate {
+                        phase -= rate;
+                        next += 1;
+                    }
+                    let t = phase as f32 / rate as f32;
+                    phase += RATE as u32;
+                    let expected = std::array::from_fn(|ch| {
+                        let a = sample(next - 2)[ch] as f32;
+                        (a + t * (sample(next - 1)[ch] as f32 - a)) / 32768.
+                    });
+                    assert_eq!(frame, expected);
+                }
+                assert_eq!((cursor, r.phase), (next, phase));
+            }
+        }
+    }
+
     #[test]
     fn isolated_onset_is_counted_in_frames() {
         let mut p = Probe::default();

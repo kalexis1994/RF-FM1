@@ -27,6 +27,7 @@ fn main() -> Result<()> {
     let mut engine = Engine::boot_at(&package, mode == "jit", mhz)?;
     engine.render(&mut vec![[0; 2]; 2 * RATE])?;
     let warmup = start.elapsed();
+    let before = engine.instruction_counts();
 
     // One deterministic MIDI score, independent of render block boundaries.
     if channel > 0 {
@@ -47,6 +48,12 @@ fn main() -> Result<()> {
         }
     }
     let elapsed = start.elapsed().as_secs_f64();
+    let [cpu0, cpu1] = engine.instruction_counts();
+    println!(
+        "render_cpu0_insns={} render_cpu1_insns={}",
+        cpu0.saturating_sub(before[0]),
+        cpu1.saturating_sub(before[1])
+    );
     let budget = 1000.0 * block as f64 / RATE as f64;
     costs.sort_unstable_by(f64::total_cmp);
     let late = costs.iter().filter(|&&ms| ms > budget).count();

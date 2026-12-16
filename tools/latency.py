@@ -158,7 +158,7 @@ if __name__ == '__main__':
     parser.add_argument('--rate', type=int, choices=[44100, 48000, 96000], default=48000)
     parser.add_argument('--block', type=int, choices=[64, 128, 256, 480, 512, 1024], default=256)
     parser.add_argument('--lead', type=int, choices=range(6, 49), help="override plugin default (ms)")
-    parser.add_argument('--mhz', type=int, choices=range(40, 241, 5))
+    parser.add_argument('--mhz', type=int, choices=range(40, 241))
     parser.add_argument('--stress', type=int, default=0, help='seconds of chord and pitch bend stress after isolated notes')
     parser.add_argument('--firmware', type=Path, default=ROOT / 'firmware/felucca-1.8.5.fwsc')
     parser.add_argument('--notes', type=int, default=6)

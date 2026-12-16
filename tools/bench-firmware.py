@@ -73,8 +73,10 @@ def run(dll, args, item):
         step = frames / RATE
         if not args.no_panel:
             dll.rackforge_plugin_connect_panel_v1(instance, None, publish)
-        set_value(0, args.lead)
-        set_value(10, args.mhz)
+        if args.lead is not None or not args.defaults:
+            set_value(0, args.lead or 20)
+        if args.mhz is not None or not args.defaults:
+            set_value(10, args.mhz or 45)
         pcm = (c.c_float * (frames * 2))()
         batch = (Event * 5)()
         block = Block(c.sizeof(Block), frames, 0, 2, None, c.addressof(pcm), c.addressof(batch))
@@ -94,6 +96,7 @@ def run(dll, args, item):
         pre = round(1.8 / step) if drums else period * args.notes
         onsets, calls, late = [], [], []
         pending = transport = None
+        pcm_hash = hashlib.sha256() if args.pcm_hash else None
         background = peak = 0.
         for i in range(pre + stress):
             block.count = 0
@@ -135,6 +138,8 @@ def run(dll, args, item):
             late.append((t - due) * 1000)
             if get(7) == 2:
                 raise RuntimeError('Worker stopped')
+            if pcm_hash is not None:
+                pcm_hash.update(pcm)
             if i < first:
                 background = max(background, max(map(abs, pcm)))
             if k >= 0:
@@ -166,7 +171,8 @@ def run(dll, args, item):
                     gaps=int(get(3)), gaps_pre=gaps_pre, dma=int(get(11)), dma_pre=dma_pre,
                     dropped=int(get(8)), events=int(get(4)), peak=round(peak, 5),
                     baseline=round(background, 5), callback_p99_us=round(sorted(calls)[int(.99*len(calls))], 1),
-                    late_ms=round(max(late), 2), temp_c=temperature())
+                    late_ms=round(max(late), 2), temp_c=temperature(),
+                    pcm_sha256=pcm_hash.hexdigest() if pcm_hash is not None else None)
     finally:
         api.deactivate(instance)
         api.destroy(instance)
@@ -176,12 +182,14 @@ if __name__ == '__main__':
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--package', type=Path, default=Path('unpacked'))
     parser.add_argument('--files', type=Path, default=Path('.'))
-    parser.add_argument('--lead', type=int, choices=range(6, 49), metavar='MS', default=20)
-    parser.add_argument('--mhz', type=int, choices=range(40, 241, 5), metavar='MHZ', default=45)
+    parser.add_argument('--defaults', action='store_true', help='Keep firmware-specific plugin defaults')
+    parser.add_argument('--lead', type=int, choices=range(6, 49), metavar='MS', help='Override queue length (baseline 20)')
+    parser.add_argument('--mhz', type=int, choices=range(40, 241), metavar='MHZ', help='Override emulated clock (baseline 45)')
     parser.add_argument('--block', type=int, choices=[128, 256, 480, 512], default=128)
     parser.add_argument('--notes', type=int, default=3)
     parser.add_argument('--interval', type=float, default=1.8)
     parser.add_argument('--stress', type=int, default=8)
+    parser.add_argument('--pcm-hash', action='store_true', help='Hash post-ready stereo PCM for regression tests')
     parser.add_argument('--no-panel', action='store_true')
     parser.add_argument('names', nargs='*')
     args = parser.parse_args()

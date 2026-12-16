@@ -5,10 +5,10 @@ mod stream;
 use rackforge_plugin_api::abi::*;
 use sha2::{Digest, Sha256};
 use std::{ffi::c_void, fs::File, io::Read, slice, sync::Arc};
-use stream::Stream;
+use stream::{Stream, Warmup};
 
 const DESCRIPTION: &[u8] =
-    br#"{"schema_version":1,"id":"org.rackforge.rffm1","version":"0.3.3","state_version":1}"#;
+    br#"{"schema_version":1,"id":"org.rackforge.rffm1","version":"0.3.4","state_version":1}"#;
 include!(concat!(env!("OUT_DIR"), "/defaults.rs"));
 const SCHEMA: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/parameters.json"));
 const CATALOG:&[u8]=br#"{"schema_version":1,"banks":[{"id":"factory","name":"Firmware","order":0}],"presets":[{"id":"felucca","name":"Felucca 1.8.5","bank":"factory","category":"Groovebox","order":0,"tags":[]}]}"#;
@@ -29,6 +29,7 @@ metadata!(catalog, CATALOG);
 struct Instance {
     fw: Arc<[u8]>,
     firmware_id: u32,
+    warmup: Warmup,
     stream: Option<Stream>,
     master: u16,
     velocity: u8,
@@ -99,24 +100,46 @@ pub unsafe extern "C" fn rackforge_plugin_validate_resource_v1(
     }
 }
 
-fn firmware(host: &HostApiV1) -> Option<(Arc<[u8]>, u32)> {
+// Only exercise known builds. The 32-bit ID is for display, never for matching.
+fn profile(sha: &str, pi: bool) -> (Warmup, u8, u32) {
+    match sha {
+        FIRMWARE_SHA if pi => (Warmup::ChordAndNote, 18, 42),
+        FIRMWARE_SHA => (Warmup::Chord, DEFAULT_LEAD, DEFAULT_MHZ),
+        // FMini-1 2.6.0
+        "625f315af1dcc78ee4251c1626a31b967667c4f396f1bcca454c570930979cf4" if pi => {
+            (Warmup::ChordAndNote, 40, 53)
+        }
+        // X0X 1.3.1
+        "bf42d520804739ce298ebbfdb13176731851b85f95c4c451ce646bc31f91d07b" if pi => {
+            (Warmup::Drums, 20, 55)
+        }
+        _ => (Warmup::None, DEFAULT_LEAD, DEFAULT_MHZ),
+    }
+}
+
+fn firmware(host: &HostApiV1) -> Option<(Arc<[u8]>, u32, String)> {
     // A damaged private copy must never prevent the user from opening PLAY.
     let local = resource_path(host, b"firmware");
     if let Some(bytes) = local.as_deref().and_then(custom_package) {
         let digest = Sha256::digest(&bytes);
         let id = u32::from_le_bytes([digest[0], digest[1], digest[2], digest[3]]).max(2);
-        return Some((bytes.into(), id));
+        return Some((bytes.into(), id, format!("{digest:x}")));
     }
     let data = read_package(&resource_path(host, b"felucca")?)?;
     (format!("{:x}", Sha256::digest(&data)) == FIRMWARE_SHA)
-        .then(|| (data.into(), u32::from(local.is_some())))
+        .then(|| (data.into(), u32::from(local.is_some()), FIRMWARE_SHA.into()))
 }
 
 unsafe extern "C" fn create(host: *const HostApiV1) -> *mut c_void {
-    let Some((fw, firmware_id)) = unsafe { host.as_ref() }.and_then(firmware) else {
+    let Some((fw, firmware_id, sha)) = unsafe { host.as_ref() }.and_then(firmware) else {
         return std::ptr::null_mut();
     };
+    let (warmup, lead, mhz) = profile(
+        &sha,
+        cfg!(all(target_os = "linux", target_arch = "aarch64")),
+    );
     Box::into_raw(Box::new(Instance {
+        warmup,
         fw,
         firmware_id,
         stream: None,
@@ -124,8 +147,8 @@ unsafe extern "C" fn create(host: *const HostApiV1) -> *mut c_void {
         velocity: 100,
         encoder_positions: [64; 7],
         sink: None,
-        lead: DEFAULT_LEAD,
-        mhz: DEFAULT_MHZ,
+        lead,
+        mhz,
         max: 0,
     }))
     .cast()
@@ -163,7 +186,7 @@ unsafe extern "C" fn activate(
     }
     let Ok(stream) = Stream::start(
         v.fw.clone(),
-        v.firmware_id < 2,
+        v.warmup,
         rate as u32,
         v.lead,
         v.mhz,
@@ -240,7 +263,7 @@ fn apply(v: &mut Instance, index: u32, value: f64, frame: u32) -> i32 {
         return STATUS_OK;
     }
     if index == 10 {
-        if !(40.0..=240.0).contains(&value) || value % 5. != 0. {
+        if !(40.0..=240.0).contains(&value) || value.fract() != 0. {
             return STATUS_INVALID_ARGUMENT;
         }
         if v.mhz != value as u32 {
@@ -421,6 +444,33 @@ mod tests {
     use super::*;
     use rackforge_plugin_api::{ParameterSchema, PluginManifest, PresetCatalog, RuntimeDescriptor};
     #[test]
+    fn only_measured_builds_receive_pi_profiles() {
+        let catalog: serde_json::Value =
+            serde_json::from_str(include_str!("../../package/web/community.json")).unwrap();
+        let fallback = (Warmup::None, DEFAULT_LEAD, DEFAULT_MHZ);
+        let mut matched = 0;
+        for entry in catalog["firmwares"].as_array().unwrap() {
+            let sha = entry["sha256"].as_str().unwrap();
+            let expected = match entry["name"].as_str().unwrap() {
+                "Felucca" => (Warmup::ChordAndNote, 18, 42),
+                "FMini-1" => (Warmup::ChordAndNote, 40, 53),
+                "X0X" => (Warmup::Drums, 20, 55),
+                _ => fallback,
+            };
+            if expected != fallback {
+                matched += 1;
+            }
+            assert_eq!(profile(sha, true), expected);
+            if sha != FIRMWARE_SHA {
+                assert_eq!(profile(sha, false), fallback);
+            }
+            let same_display_id = format!("{}{}", &sha[..8], "0".repeat(56));
+            assert_eq!(profile(&same_display_id, true), fallback);
+        }
+        assert_eq!(matched, 3);
+    }
+
+    #[test]
     fn metadata_matches_rackforge() {
         let manifest: PluginManifest =
             toml::from_str(include_str!("../../package/rackforge-plugin.toml")).unwrap();
@@ -444,6 +494,7 @@ mod tests {
         let mut instance = Instance {
             fw: Arc::from([]),
             firmware_id: 0,
+            warmup: Warmup::Chord,
             stream: None,
             master: 700,
             velocity: 88,
@@ -461,7 +512,7 @@ mod tests {
             assert_eq!(state, [3, 14, 45, 188, 2, 88]);
             assert_eq!(load(p, [1, 16].as_ptr(), 2), STATUS_OK);
             assert_eq!((instance.lead, instance.mhz), (16, DEFAULT_MHZ));
-            for invalid in [[2, 15, 39], [2, 5, 60], [2, 10, 42], [1, 10, 50]] {
+            for invalid in [[2, 15, 39], [2, 5, 60], [2, 10, 241], [1, 10, 50]] {
                 assert_eq!(load(p, invalid.as_ptr(), 3), STATUS_INVALID_ARGUMENT);
                 assert_eq!((instance.lead, instance.mhz), (16, DEFAULT_MHZ));
             }

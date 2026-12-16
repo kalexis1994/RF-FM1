@@ -61,6 +61,14 @@ impl Engine {
         self.machine.soc.refill.starved
     }
 
+    /// Guest instruction counters. CPU1 may stay in reset for an entire patch.
+    pub fn instruction_counts(&self) -> [u64; 2] {
+        [
+            self.machine.cpu.insn_count,
+            self.machine.cpu1.as_ref().map_or(0, |c| c.insn_count),
+        ]
+    }
+
     pub fn identity(&self) -> &str {
         &self.identity
     }

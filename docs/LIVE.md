@@ -2,8 +2,14 @@
 
 ## Raspberry Pi 4 Model B
 
-See the [0.3.3 firmware comparison](PI4-FIRMWARE.md) for measurements with
-the live panel, the test commands and the limitations of this probe.
+See the [0.3.4 Pi measurements](PI4-PROFILES.md) and the
+[0.3.3 baseline](PI4-FIRMWARE.md) for tests with the live panel.
+
+New Linux AArch64 instances choose the initial queue and virtual clock by
+firmware SHA-256. Felucca 1.8.5 uses 18 ms at 42 MHz, FMini-1 2.6.0 uses
+40 ms at 53 MHz and X0X 1.3.1 uses 20 ms at 55 MHz. Other images retain
+the 20 ms / 45 MHz fallback. Explicit controls or restored state take
+precedence. Clock resolution is 1 MHz within the original 40–240 MHz range.
 
 The Pi build uses the AArch64 JIT and a Cortex-A72 Rust target. The virtual
 CPU clock is a speed and fidelity trade-off inside the emulator. It has no
@@ -66,10 +72,11 @@ py -3 tools/latency.py --block 480 --notes 6 --stress 15
 
 ## Measuring
 
-Wait for Ready. The producer discards 4.3 seconds of emulated startup
-audio. Only built-in Felucca receives a test chord and pitch bend during
-startup to compile those paths before the first real note. External
-firmware starts without test notes. Changing the clock restarts the firmware. Save or release
+Wait for Ready. The producer discards 4.3 seconds of guest audio, or 5.8
+seconds for the two Pi synth profiles. Felucca receives a chord and pitch
+bend. On the Pi, Felucca and FMini-1 also exercise a solo note and allow
+effects tails to decay. X0X on the Pi enables one step, starts and stops
+transport and clears the step. Unknown images receive no synthetic input. Changing the clock restarts the firmware. Save or release
 notes before changing it. All MIDI channels map to part one.
 
 The audio callback copies stereo frames from a bounded queue. It wakes
@@ -77,6 +84,8 @@ the producer once per block. The producer schedules incoming MIDI at the
 requested lead plus its sample offset, renders batches of up to 64 frames,
 and parks when the queue is full. The minimum effective target is one
 host block. The worker owns the machine, JIT and linear resampler.
+A separate worker handles panel compression and publication. At most
+one snapshot can be in flight. A slow reader can miss display updates.
 
 - Last MIDI onset measures the time from a note event's frame to either
   channel reaching -60 dBFS. Play one short note and let it decay fully.
@@ -116,7 +125,7 @@ the isolated notes. The DMA and host counters cover the whole run.
 | 50 | 256 | 18 | 25 | 424 | 25.32 | 4 | 0 |
 | 50 | 256 | 24 | 14 | 239 | 30.85 | 0 | 0 |
 
-The Linux AArch64 build starts at 45 MHz and 20 ms to leave some margin
+The earlier Linux AArch64 build used 45 MHz and 20 ms to leave some margin
 for other work. At 256 frames, 16 ms is worth trying on a lightly loaded
 system. The 40 MHz setting showed firmware deadline failures under heavier
 MIDI traffic. At 240 MHz the unpaced reference melody rendered at only

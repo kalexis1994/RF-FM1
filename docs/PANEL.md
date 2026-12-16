@@ -1,4 +1,4 @@
-# RF-FM1 0.3.3 on Windows
+# RF-FM1 0.3.4 on Windows
 
 Close the older Desktop and open **Start RF-FM1.cmd** from this directory's
 parent. The launcher runs `dist/rackforge.exe` with the isolated library
@@ -6,7 +6,7 @@ in `target/audition`. Repeated builds replace `dist/RF-FM1.rfplugin`
 and preserve session settings. The installed copy of RackForge
 and its normal plugin store are independent of the audition.
 
-Version 0.3.3 includes Felucca. Earlier packages required an external file
+Version 0.3.4 includes Felucca. Earlier packages required an external file
 that could disappear when uninstalling the plugin. To check discovery and
 preset loading without external firmware without starting the audio engine,
 run ./tools/check-core.ps1 -InstallOnly after preparing the audition.
@@ -86,8 +86,9 @@ included in the package.
 ## Core integration
 
 The optional rackforge_plugin_connect_panel_v1 export connects a worker to
-one host-owned mailbox per native instance. The worker checks demand up to
-30 times per second of rendered audio. The existing foreground parameter
+one host-owned mailbox per native instance. A dedicated publisher queries demand,
+compresses snapshots and calls the host. The emulator offers one owned
+snapshot at up to 30 Hz and skips capture while the publisher is busy. The existing foreground parameter
 sync requests the latest frame about every 100 ms. Audio commands only
 clone the reader handle. The control side reads the frame and encodes
 base64. The host sends panel_frame to the matching iframe when data
@@ -168,7 +169,7 @@ py -3 tools/latency.py --block 480 --notes 4 --stress 10 --lead 20
 ~~~
 
 The Core check loads the installed DLL through the same native loader
-as Desktop. The Python panel test uses a Python callback on the producer
-to capture frames, which can stall that worker. Use the Core probe for
+as Desktop. The Python panel test uses a Python callback on the publisher
+to capture frames. A slow callback can skip screen updates. Use the Core probe for
 integration timing. The UI test runs headless with mock RackForge messages
 and the captured firmware screen. These tests use no MIDI or audio device.

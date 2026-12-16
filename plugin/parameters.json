@@ -12,7 +12,7 @@
     {"index":7,"name":"Engine status","id":"engine_status","page":"engine","order":7,"kind":{"type":"meter","minimum":0,"maximum":2},"flags":{"read_only":true},"suggested_control":"meter"},
     {"index":8,"name":"Dropped events","id":"dropped_events","page":"engine","order":8,"kind":{"type":"meter","minimum":0,"maximum":4294967295},"flags":{"read_only":true},"suggested_control":"meter"},
     {"index":9,"name":"Effective target","id":"effective_target","page":"engine","order":9,"kind":{"type":"meter","minimum":0,"maximum":2000},"flags":{"read_only":true},"suggested_control":"meter"},
-    {"index":10,"name":"Emulated clock","id":"emulated_clock","page":"engine","order":10,"kind":{"type":"integer","minimum":40,"maximum":240,"step":5,"default":240,"unit":"MHz"},"flags":{"read_only":false},"suggested_control":"knob"},
+    {"index":10,"name":"Emulated clock","id":"emulated_clock","page":"engine","order":10,"kind":{"type":"integer","minimum":40,"maximum":240,"step":1,"default":240,"unit":"MHz"},"flags":{"read_only":false},"suggested_control":"knob"},
     {"index":11,"name":"DMA misses","id":"dma_misses","page":"engine","order":11,"kind":{"type":"meter","minimum":0,"maximum":4294967295},"flags":{"read_only":true},"suggested_control":"meter"}
   ]
 }
