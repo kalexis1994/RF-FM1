@@ -1,0 +1,18 @@
+{
+  "schema_version": 1,
+  "pages": [{"id":"engine","name":"Engine"}],
+  "parameters": [
+    {"index":0,"name":"Buffer target","id":"buffer_target","page":"engine","order":0,"kind":{"type":"integer","minimum":6,"maximum":48,"step":1,"default":16,"unit":"ms"},"flags":{"read_only":false},"suggested_control":"knob"},
+    {"index":1,"name":"Last onset","id":"last_onset","page":"engine","order":1,"kind":{"type":"meter","minimum":0,"maximum":500},"flags":{"read_only":true},"suggested_control":"meter"},
+    {"index":2,"name":"Measurements","id":"measurements","page":"engine","order":2,"kind":{"type":"meter","minimum":0,"maximum":4294967295},"flags":{"read_only":true},"suggested_control":"meter"},
+    {"index":3,"name":"Starved blocks","id":"starved_blocks","page":"engine","order":3,"kind":{"type":"meter","minimum":0,"maximum":4294967295},"flags":{"read_only":true},"suggested_control":"meter"},
+    {"index":4,"name":"Notes","id":"notes","page":"engine","order":4,"kind":{"type":"meter","minimum":0,"maximum":4294967295},"flags":{"read_only":true},"suggested_control":"meter"},
+    {"index":5,"name":"Sample rate","id":"sample_rate","page":"engine","order":5,"kind":{"type":"meter","minimum":0,"maximum":192000},"flags":{"read_only":true},"suggested_control":"meter"},
+    {"index":6,"name":"Block size","id":"block_size","page":"engine","order":6,"kind":{"type":"meter","minimum":0,"maximum":32768},"flags":{"read_only":true},"suggested_control":"meter"},
+    {"index":7,"name":"Engine status","id":"engine_status","page":"engine","order":7,"kind":{"type":"meter","minimum":0,"maximum":2},"flags":{"read_only":true},"suggested_control":"meter"},
+    {"index":8,"name":"Dropped events","id":"dropped_events","page":"engine","order":8,"kind":{"type":"meter","minimum":0,"maximum":4294967295},"flags":{"read_only":true},"suggested_control":"meter"},
+    {"index":9,"name":"Effective target","id":"effective_target","page":"engine","order":9,"kind":{"type":"meter","minimum":0,"maximum":2000},"flags":{"read_only":true},"suggested_control":"meter"},
+    {"index":10,"name":"Emulated clock","id":"emulated_clock","page":"engine","order":10,"kind":{"type":"integer","minimum":40,"maximum":240,"step":5,"default":240,"unit":"MHz"},"flags":{"read_only":false},"suggested_control":"knob"},
+    {"index":11,"name":"DMA misses","id":"dma_misses","page":"engine","order":11,"kind":{"type":"meter","minimum":0,"maximum":4294967295},"flags":{"read_only":true},"suggested_control":"meter"}
+  ]
+}

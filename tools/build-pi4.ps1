@@ -1,0 +1,29 @@
+# Build a standalone Linux/aarch64 archive without installing it on either host.
+param([string]$Store)
+$ErrorActionPreference = 'Stop'
+$root = Split-Path -Parent $PSScriptRoot
+$hostRoot = Join-Path (Split-Path -Parent $root) 'rackforge'
+if (!$Store) {
+    $Store = Join-Path $hostRoot 'target/rf-fm1-host/release/rackforge-store.exe'
+    if (!(Test-Path $Store)) { $Store = Join-Path $hostRoot 'target/release/rackforge-store.exe' }
+}
+$Store = (Resolve-Path $Store).Path
+$oldLinker = $env:CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER
+$oldFlags = $env:CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_RUSTFLAGS
+Push-Location $root
+try {
+    if (!(Test-Path 'target/zig-tools/ziglang/zig.exe')) {
+        py -3 -m pip install --target target/zig-tools ziglang==0.14.1
+        if ($LASTEXITCODE) { throw 'Could not install local cross linker' }
+    }
+    $env:CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER = "$root/tools/zig-pi4.cmd"
+    $env:CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_RUSTFLAGS = '-C target-cpu=cortex-a72'
+    cargo build --locked --release --target aarch64-unknown-linux-gnu -p rf-fm1-plugin -p rf-fm1-lab -j 4
+    if ($LASTEXITCODE) { throw 'RF-FM1 cross build failed' }
+
+    & "$PSScriptRoot/pack.ps1" -Store $Store -Pi4
+} finally {
+    $env:CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER = $oldLinker
+    $env:CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_RUSTFLAGS = $oldFlags
+    Pop-Location
+}

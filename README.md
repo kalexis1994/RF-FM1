@@ -1,0 +1,88 @@
+# RF-FM1
+
+Windows x64 and Raspberry Pi 4B (Linux aarch64) prototype for playing Felucca 1.8.5 through a native RackForge
+instrument. The offline lab also accepts other trusted local FM-1 firmware.
+PLAY connects the hardware controls and live LCD to the running firmware.
+Click the screen or Large LCD to switch to the emulator layout. Engine and
+CONFIG show audio settings and latency counters. Flash changes are temporary.
+The live build accepts only the verified Felucca package.
+
+## Raspberry Pi 4B
+
+See [Live audio](docs/LIVE.md) for the Cortex-A72 build, the measured
+Felucca settings and a paced stress test without an audio device.
+
+## Play in RackForge Desktop
+
+The [panel guide](docs/PANEL.md) covers controls, the Core bridge and tests.
+On Windows, after preparing an audition, close the earlier Desktop and open
+**Start RF-FM1.cmd**. It uses the prepared host and library without rebuilding.
+For a new build, use the adjacent RackForge checkout with panel support.
+Build the embedded web UI and Desktop as described in [Live audio](docs/LIVE.md).
+With Desktop closed, run the following in PowerShell 7 from this repository.
+
+```powershell
+./tools/audition.ps1
+```
+
+The command builds RF-FM1 and copies the previously compiled Desktop from
+the adjacent RackForge checkout. The two Windows outputs are always
+`dist/RF-FM1.rfplugin` and `dist/rackforge.exe`. Use `-PrepareOnly` to
+refresh them without launching Desktop. The test session, audio settings
+and the latest logs stay in `target/audition`. Both paths are ignored by
+the RF-FM1 repository. Use the launcher to open the isolated test library.
+Starting with 0.2.2 the package includes verified Felucca 1.8.5, its
+complete upstream source archive, notices and licenses under firmware/.
+A new RackForge library needs no separate firmware installation.
+Open PLAY, wait for Ready and
+play a short note on a MIDI keyboard. Let the sound decay between readings.
+
+## Offline render on Windows
+
+Use Rust 1.98.0 and PowerShell 7. From the repository root, run
+
+```powershell
+./tools/check-felucca.ps1
+```
+
+The script downloads [Felucca 1.8.5](https://github.com/hugelton/Felucca/releases/tag/v1.8.5)
+from its author's release on first use. It checks the package SHA-256 before
+booting, compares a MIDI audition across 128- and 257-frame blocks, checks
+the LCD for nonuniform pixels and verifies a silent control. Add
+`-CompareInterpreter` to run a slower CPU reference pass. Results and WAVs
+go under a new timestamped directory in `artifacts/` on each run.
+
+To exercise another trusted local firmware, choose an unused WAV path and
+a DIN MIDI channel from 1 to 16. Channel 0 suppresses all input. A firmware
+may need panel controls or USB and produce silence even when it boots.
+
+```powershell
+cargo run --locked --release -p rf-fm1-lab -- firmware/example.fwsc example.wav 128 1 jit
+```
+
+The lab accepts packages up to 4 MiB. Only use firmware you trust. The
+emulator runs in the lab process. This tool does not connect to a physical
+FM-1. Flash changes last for the current process only.
+
+## Development
+
+- `crates/rf-fm1-engine` owns a machine per instance and exposes stereo PCM,
+  RGB565 display pixels and timed MIDI input.
+- `plugin` owns the native ABI, producer thread, bounded queues and onset meter.
+- `package/web/` contains the two PLAY layouts and CONFIG.
+- `tools/rf-fm1-lab` measures offline rendering and writes 44.1 kHz, 16-bit WAVs.
+- [Performance notes](docs/PERFORMANCE.md) document the reference workload
+  and the boundary for live audio.
+
+```powershell
+cargo fmt --all -- --check
+cargo clippy --locked --workspace --all-targets -- -D warnings
+cargo test --locked --workspace
+```
+
+## Third-party work
+
+The engine uses [fm1-emu by Joakim Eriksson](https://github.com/joakimeriksson/fm1-emu)
+at a pinned Git revision. Its MIT notice is included in [LICENSE.fm1-emu](LICENSE.fm1-emu).
+Felucca and other firmware packages retain their authors' licenses. Firmware,
+saves, local renders and build products are excluded from Git.

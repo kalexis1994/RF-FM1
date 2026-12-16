@@ -1,0 +1,9 @@
+[package]
+name = "rf-fm1-engine"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+
+[dependencies]
+fm1-soc.workspace = true
+anyhow.workspace = true

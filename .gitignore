@@ -1,0 +1,7 @@
+/target/
+/artifacts/
+/firmware/
+*.fwsc
+*.fm1save
+*.wav
+/dist/

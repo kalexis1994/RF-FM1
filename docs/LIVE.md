@@ -1,0 +1,124 @@
+# RF-FM1 live audio
+
+## Raspberry Pi 4 Model B
+
+The Pi build uses the AArch64 JIT and a Cortex-A72 Rust target. The virtual
+CPU clock is a speed and fidelity trade-off inside the emulator. It has no
+effect on the Pi clock or the requested audio sample rate. Felucca still
+renders at 44,100 Hz. Different virtual clocks change MIDI response and can
+produce different PCM. At a clock too low for a patch, the firmware can miss
+its own DMA deadlines even when the host queue has plenty of data.
+
+### Build from Windows
+
+Use PowerShell 7, Rust with the repository toolchain, Python 3 via py,
+and rackforge-store from the adjacent RackForge checkout. The cross build
+downloads Zig 0.14.1 into target/zig-tools on first use.
+
+~~~powershell
+rustup target add aarch64-unknown-linux-gnu
+./tools/build-pi4.ps1
+~~~
+
+The script replaces `dist/RF-FM1-linux-aarch64.rfplugin` and leaves
+rf-fm1-lab in `target/aarch64-unknown-linux-gnu/release`. It does not
+install anything on the target. Copy the archive and `tools/latency.py`
+into a test directory on the Pi. The package includes [Felucca 1.8.5](https://github.com/hugelton/Felucca/releases/tag/v1.8.5)
+and its matching upstream source and license files. The build checks the
+SHA-256 digests and the plugin checks the firmware again at load time.
+
+~~~sh
+python3 -m zipfile -e RF-FM1-linux-aarch64.rfplugin unpacked
+python3 latency.py --dll ./unpacked/lib/librf_fm1_plugin.so \
+  --firmware ./unpacked/firmware/felucca-1.8.5.fwsc --block 256 --notes 6 --stress 60
+~~~
+
+When installing through RackForge, use the Linux aarch64 package.
+RackForge resolves the firmware from the package. Use one instance for
+the initial audition.
+
+## Windows audition
+
+From the adjacent rackforge checkout, build the embedded web app and the
+host with native panel support. Use the MSVC toolchain, the Visual Studio
+x64 developer environment, LLVM and CPAL_ASIO_DIR pointing to the ASIO SDK.
+
+~~~powershell
+pnpm --dir web install --frozen-lockfile
+pnpm --dir web build
+cargo +1.98.0-x86_64-pc-windows-msvc build --release --locked --target-dir target/rf-fm1-ui -p rackforge-store -p rackforge-desktop
+~~~
+
+From RF-FM1, with Desktop closed, run `./tools/audition.ps1` to publish
+`dist/rackforge.exe` and `dist/RF-FM1.rfplugin` and launch the test host.
+The isolated library at `target/audition` survives rebuilds. Use
+`-PrepareOnly` to skip launch. Rebuild Desktop in its own repository
+beforehand when its source or embedded web app has changed.
+For an ABI-only measurement with the local firmware present, run
+
+~~~powershell
+cargo build --release --locked -p rf-fm1-plugin
+py -3 tools/latency.py --block 480 --notes 6 --stress 15
+~~~
+
+## Measuring
+
+Wait for Ready. The producer discards 4.3 seconds of emulated startup
+audio, including a chord and pitch bend to compile those paths before
+the first real note. Changing the clock restarts Felucca. Save or release
+notes before changing it. All MIDI channels map to part one.
+
+The audio callback copies stereo frames from a bounded queue. It wakes
+the producer once per block. The producer schedules incoming MIDI at the
+requested lead plus its sample offset, renders batches of up to 64 frames,
+and parks when the queue is full. The minimum effective target is one
+host block. The worker owns the machine, JIT and linear resampler.
+
+- Last MIDI onset measures the time from a note event's frame to either
+  channel reaching -60 dBFS. Play one short note and let it decay fully.
+  A valid attack needs at least 100 ms of quiet and a response within 500 ms.
+- Starved blocks include partial output and silent blocks while refilling.
+  Increase the buffer if this rises. Check the host's own XRUN counter too.
+- Dropped MIDI reports events lost at the plugin input. DMA misses indicate
+  firmware-side starvation. Try a higher virtual clock for DMA misses,
+  then check that the producer can still sustain real time.
+- Reset counters clears the panel readings without rebooting the instrument.
+
+The probe invokes the native plugin ABI with a paced synthetic MIDI stream.
+It checks each isolated onset against the output samples. Stress sends a
+new four-note chord every 240 ms and pitch bend every block. Smaller blocks
+therefore increase MIDI traffic. Use --lead and --mhz to override defaults.
+Exit status is nonzero on detected starvation, missed DMA, MIDI drops,
+silence during stress or incomplete onset measurements. Host scheduling
+jitter can bunch callbacks and contribute to underruns. These measurements
+exclude controller transport, host routing and physical audio I/O.
+
+## Audio baseline before the live panel on 2026-12-16
+
+Raspberry Pi 4 Model B Rev 1.4, Linux aarch64, performance governor,
+1.8 GHz, Felucca 1.8.5, one plugin instance and RackForge Core running
+separately. These are individual runs at 48 kHz. Stress duration excludes
+the isolated notes. The DMA and host counters cover the whole run.
+
+| Clock (MHz) | Frames | Buffer (ms) | Stress (s) | Notes | Median onset (ms) | Starved blocks | DMA misses |
+| ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 40 | 128 | 10 | 25 | 424 | 17.21 | 21 | 75 |
+| 40 | 256 | 12 | 30 | 504 | 18.90 | 0 | 0 |
+| 40 | 256 | 14 | 60 | 1006 | 21.28 | 0 | 0 |
+| 40 | 256 | 14 | 60 | 1006 | 21.28 | 13 | 0 |
+| 45 | 256 | 16 | 35 | 589 | 23.40 | 0 | 0 |
+| 45 | 256 | 20 | 60 | 1006 | 27.11 | 0 | 0 |
+| 45 | 256 | 20 | 65 | 1090 | 27.11 | 0 | 0 |
+| 50 | 256 | 18 | 25 | 424 | 25.32 | 4 | 0 |
+| 50 | 256 | 24 | 14 | 239 | 30.85 | 0 | 0 |
+
+The Linux AArch64 build starts at 45 MHz and 20 ms to leave some margin
+for other work. At 256 frames, 16 ms is worth trying on a lightly loaded
+system. The 40 MHz setting showed firmware deadline failures under heavier
+MIDI traffic. At 240 MHz the unpaced reference melody rendered at only
+0.39x real time on this Pi. The Windows build keeps the reference 240 MHz
+and 16 ms. At 480 frames a Windows test measured 23.51 ms median with no
+starvation. Another run at the same settings had 24 starved blocks when
+the test host was up to 102 ms late. Results depend
+on scheduling, patches and concurrent plugins. Repeat the test on the
+target setup before relying on any particular buffer size.
