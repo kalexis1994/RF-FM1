@@ -2,6 +2,9 @@
 
 ## Raspberry Pi 4 Model B
 
+See the [0.3.3 firmware comparison](PI4-FIRMWARE.md) for measurements with
+the live panel, the test commands and the limitations of this probe.
+
 The Pi build uses the AArch64 JIT and a Cortex-A72 Rust target. The virtual
 CPU clock is a speed and fidelity trade-off inside the emulator. It has no
 effect on the Pi clock or the requested audio sample rate. Felucca still
