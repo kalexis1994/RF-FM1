@@ -1,0 +1,355 @@
+--- a/fm1-core/src/jit.rs
++++ b/fm1-core/src/jit.rs
+@@ -991,6 +991,9 @@
+     rc: RegCache,
+     /// emitting a probe copy (`emit_ops`): the block's instructions
+     probe_copy: Option<u32>,
++    // A single transfer can only request a break on the helper path.
++    // (next pc, instructions left, optional load destination)
++    transfer: Option<(u32, u32, Option<u8>)>,
+ }
+
+ /// Guest registers kept in host registers within a block. `ld_reg` loads one into its host
+@@ -1327,6 +1330,9 @@
+     /// Leave with pc = imm, `count` instructions of this block done.
+     fn exit_imm(&mut self, pc: u32, count: u32) {
+         self.flush();
++        self.exit_synced(pc, count);
++    }
++    fn exit_synced(&mut self, pc: u32, count: u32) {
+         self.a.mov32(9, pc);
+         self.a.str(9, CPU, off_pc());
+         self.a.add_imm(0, DONE, count);
+@@ -1388,6 +1394,24 @@
+         self.a.add_imm(2, DONE, i);
+     }
+
++    // Inline RAM and flash accesses cannot set brk. At the only
++    // point that can, call() has already written the entire register
++    // cache back. Commit a signed/unsigned load result before leaving
++    // and never flush the stale cached value over it.
++    fn transfer_done(&mut self, idx: u32, done: Label) {
++        if let Some((pc, rest, dst)) = self.transfer {
++            self.a.ldr(9, CTX, OFF_BRK);
++            self.a.cbz(9, done);
++            if let Some(d) = dst {
++                self.a.str(0, CPU, off_reg(d & 15));
++            }
++            self.rest(rest);
++            self.exit_synced(pc, idx + 1);
++        } else {
++            self.a.b(done);
++        }
++    }
++
+     /// w0 = load(width, signed) at guest address w0. Inline RAM / XIP, else the bus.
+     fn load(&mut self, w: u8, signed: bool, idx: u32) {
+         let (xip, slow, done) = (self.a.label(), self.a.label(), self.a.label());
+@@ -1435,7 +1459,7 @@
+             (1, true) => self.a.sbfx(0, 0, 0, 8),
+             _ => {}
+         }
+-        self.a.b(done);
++        self.transfer_done(idx, done);
+         self.a.cold(false);
+         self.a.bind(done);
+     }
+@@ -1469,7 +1493,7 @@
+         self.a.add_imm(3, DONE, idx);
+         self.a.mov32(4, w as u32);
+         self.call(self.h_write);
+-        self.a.b(done);
++        self.transfer_done(idx, done);
+         self.a.cold(false);
+         self.a.bind(done);
+     }
+@@ -2420,6 +2444,19 @@
+                 }
+             }
+         }
++        // There is no probe between two glued operations or inside
++        // a reordered pair. With a single tick left, return at its
++        // head and let the interpreter handle the split and IRQ hold.
++        // PC probes only select legal boundaries and cannot match this.
++        if probe && !profile && (op.glue || matches!(op.fast, Fast::Swap { .. })) {
++            let split = g.a.label();
++            g.a.cmp_imm(STOPI, ins + 1);
++            g.a.b_cond(AC::Eq, split);
++            g.a.cold(true);
++            g.a.bind(split);
++            g.exit_imm(pc, ins);
++            g.a.cold(false);
++        }
+         if probe && ins > 0 && !previous_glued {
+             if ops.len() >= 32 && !ops.last().unwrap().fast.may_jump() {
+                 // The next call may extend past this block. Stop at the
+@@ -2435,6 +2472,7 @@
+                 g.probe_point(pc, ins);
+             }
+         }
++        let was_glued = previous_glued;
+         previous_glued = op.glue;
+         let next_pc = pc + op.len as u32;
+         if let Some((d, a, b, sub)) = live_sum(op) {
+@@ -2506,8 +2544,22 @@
+             ins = j;
+             break;
+         }
++        // These forms have no updates after the access except the
++        // loaded register. Keep the normal checks for pairs, post-
++        // increments, predication, multi-word and read-modify-write ops.
++        if !profile && !op.glue && !op.pair_head && !op.careful && !was_glued {
++            let dst = match op.fast {
++                Fast::Ld { d, .. } | Fast::LdW { d, .. } | Fast::LdWSp { d, .. }
++                | Fast::LdBu { d, .. } | Fast::LdIdx { d, .. } | Fast::LdPre { d, .. } => Some(Some(d)),
++                Fast::St { .. } | Fast::StW { .. } | Fast::StWSp { .. }
++                | Fast::StIdx { .. } | Fast::StPre { .. } => Some(None),
++                _ => None,
++            };
++            g.transfer = dst.map(|d| (next_pc, insns(ops) - (ins + 1), d));
++        }
+         let bus_used = emit_op::<B>(g, op.fast, ins, next_pc, profile);
+-        if bus_used && !op.fast.may_jump() {
++        let checked = g.transfer.take().is_some();
++        if bus_used && !checked && !op.fast.may_jump() {
+             let rest = insns(ops) - (ins + 1);
+             if op.glue {
+                 // leaving between a glued pair's two instructions: interrupts wait for the second
+@@ -2566,6 +2618,7 @@
+         stops: stops.is_some(),
+         rc: RegCache::default(),
+         probe_copy: None,
++        transfer: None,
+     };
+     // A probe copy may include pairs, stopping only between whole pairs.
+     // A probe inside one still goes through the runner's precise slow path.
+@@ -2576,13 +2629,11 @@
+         && (ops.len() < 32 || ops.last().is_some_and(|o| o.fast.may_jump())
+             || (!profile && guard.is_none() && (0x0200_0000..0x0400_0000).contains(&pc0)));
+     let probe_l = probe_ok.then(|| g.a.label());
+-    // A busy core may reach a linked flash block with less than a
+-    // block left. Only use an instruction count as an index when all
+-    // boundaries in the probe copy are legal, including the last one.
+-    let tail = (probe_ok && !profile && guard.is_none()
+-        && (0x0200_0000..0x0400_0000).contains(&pc0)
+-        && ops.iter().all(|o| !o.pair_head && !o.glue && !o.careful
+-            && !matches!(o.fast, Fast::Swap { .. }))).then(|| g.a.label());
++    // A short CPU1 slice uses the probe copy with an instruction
++    // count. RAM still enters through its version guard. An interior
++    // stop selected by PC is distinct from any count (at most 64).
++    const BY_PC: u32 = 0xfff;
++    let tail = (probe_ok && !profile).then(|| g.a.label());
+     // prologue (entry from Rust); chained blocks enter at the body
+     g.a.stp_pre(29, 30, SP, -FRAME);
+     g.a.stp(CPU, CTX, SP, 16);
+@@ -2601,27 +2652,33 @@
+     // stop_pc is set by the scheduler for the duration of this stretch.
+     // x24 is callee-saved, including across the DSP and bus helpers.
+     if g.stops { g.a.ldr(KEEP2, CPU, off_stop_pc()); }
++    // Chained jumps never pay for the initial-entry test. Rust enters
++    // once through the exact-cap check. Subsequent links have DONE > 0.
++    let check = g.a.label();
++    if g.stops {
++        g.a.movz(STOPI, 0, 0);
++        g.a.b(check);
++    }
+     let body = g.a.here();
+     // Only a RAM block must defer interior probe dispatch until after
+     // checking its code. Flash can branch straight to the probe copy.
+     let deferred = probe_ok && guard.is_some();
+     if deferred { g.a.movz(STOPI, 0, 0); }
+-    let check = g.a.label();
+     let run = g.a.label();
+     let stop = g.a.label();
+     let cost = insns(ops) + then.len() as u32;
+     if let Some(whole) = stops {
+-        // Initial entry, or a non-probing call. Enforce the exact cap.
+-        g.a.cbz(DONE, check);
++        // Busy links take the same exact-cap path as initial entry.
+         g.a.cbz(KEEP2, check);
+         if whole && cost <= crate::STRETCH_ROOM {
+             // A chained probe has to leave a full block of headroom
+             // anyway. This also proves the current prefix fits.
++            // Start the peripheral flag load before the arithmetic.
++            g.a.ldr(3, CPU, off_stop_io());
+             g.a.add_imm(9, DONE, crate::STRETCH_ROOM);
+             g.a.cmp(9, LIMIT);
+             g.a.b_cond(AC::Hs, stop);
+-            g.a.ldr(9, CPU, off_stop_io());
+-            g.a.cbnz(9, stop);
++            g.a.cbnz(3, stop);
+
+             let bytes: u32 = ops.iter().map(|o| o.len as u32).sum();
+             g.a.mov32(4, pc0);
+@@ -2637,7 +2694,7 @@
+             g.a.cbz(9, compare);
+             if let Some(probe) = probe_l {
+                 if deferred {
+-                    g.a.movz(STOPI, 1, 0);
++                    g.a.movz(STOPI, BY_PC, 0);
+                     g.a.b(run);
+                 } else {
+                     g.a.b(probe);
+@@ -2671,12 +2728,16 @@
+     g.a.cold(true);
+     if let Some(start) = tail {
+         g.a.bind(short);
+-        // Keep the entry and probe contracts. A zero budget, including
+-        // the last jump in a predicated body, cannot run a single op.
+-        g.a.cbz(DONE, stop);
+-        g.a.cbnz(KEEP2, stop);
++        // This path is also legal at initial entry. The runner has
++        // already capped an interior stop to its exact distance.
++        g.a.ldr(9, CTX, std::mem::offset_of!(Ctx, inside) as u32);
++        g.a.cbnz(9, stop);
+         g.a.subs(STOPI, LIMIT, DONE);
+-        g.a.b_cond(AC::Hi, start);
++        g.a.b_cond(AC::Ls, stop);
++        // Force the probe copy to exit at STOPI, regardless of the
++        // register snapshot. It cannot reach the chain at the end.
++        g.a.movz(KEEP2, 0, 0);
++        g.a.b(if deferred { run } else { start });
+     }
+     g.a.bind(stop);
+     g.exit_imm(pc0, 0);
+@@ -2702,7 +2763,13 @@
+         g.a.bind(valid);
+     }
+     if let Some(l) = probe_l.filter(|_| deferred) {
+-        g.a.cbnz(STOPI, l);
++        if let Some(start) = tail {
++            g.a.cmp_imm(STOPI, BY_PC);
++            g.a.b_cond(AC::Eq, l);
++            g.a.cbnz(STOPI, start);
++        } else {
++            g.a.cbnz(STOPI, l);
++        }
+     }
+
+     #[cfg(all(target_arch = "aarch64", target_os = "linux"))]
+@@ -2912,7 +2979,7 @@
+
+     #[cfg(target_arch = "aarch64")]
+     #[test]
+-    fn cpu1_chain_tail_leaves_before_a_pair_or_after_mmio() {
++    fn cpu1_chain_tail_runs_whole_pairs_and_leaves_after_mmio() {
+         let mut bus = Memory::new();
+         let mem = bus.jit_mem().unwrap();
+         let mut jit = Jit::new(false).unwrap();
+@@ -2931,11 +2998,94 @@
+             cpu.regs[3] = MMIO;
+             bus.mmio = 42;
+             bus.due_on_mmio = true;
++            cpu.regs[..2].fill(0);
++            if id == 0 {
++                let n = unsafe { run(from, &mut cpu, &mut bus, &mem, 0, 2, false) }.0;
++                assert_eq!((n, cpu.pc, cpu.regs[0], cpu.regs[1]), (1, pc, 0, 0));
++            }
+             let n = unsafe { run(from, &mut cpu, &mut bus, &mem, 0, 3, false) }.0;
+             if id == 0 {
+-                assert_eq!((n, cpu.pc, cpu.regs[0], cpu.regs[1]), (1, pc, 0, 0));
++                assert_eq!((n, cpu.pc, cpu.regs[0], cpu.regs[1]), (3, pc + 4, 1, 2));
+             } else {
+                 assert_eq!((n, cpu.pc, cpu.regs[0], cpu.regs[1]), (2, pc + 2, 42, 0));
++            }
++        }
++    }
++
++    #[cfg(target_arch = "aarch64")]
++    #[test]
++    fn cpu1_short_entry_respects_pairs_and_interrupts() {
++        use Fast::*;
++        let mut bus = Memory::new();
++        let mem = bus.jit_mem().unwrap();
++        let mut jit = Jit::new(false).unwrap();
++        jit.stops = true;
++        let pc = 0x0200_0200;
++        let ops = [
++            op(MovI { d: 0, v: 4 }),
++            BOp { pair_head: true, glue: true, ..op(MovI { d: 1, v: 5 }) },
++            op(MovI { d: 2, v: 6 }),
++            BOp { fast: Swap { idx: 0 }, len: 4, careful: true, pair_head: true, glue: false },
++            op(MovI { d: 3, v: 9 }), op(Nop),
++        ];
++        let swaps = [(MovI { d: 1, v: 7 }, Mov { d: 2, s: 1 }, 2)];
++        for _ in 0..HOT { jit.entry::<Memory>(0, &ops, &swaps, None, pc, &mem, true, false); }
++        let code = jit.entry::<Memory>(0, &ops, &swaps, None, pc, &mem, true, false).unwrap().code;
++        for stop in [0, pc + 12] {
++            for cap in 0..=7 {
++                let mut cpu = Cpu::new(pc);
++                cpu.stop_pc = stop;
++                let (n, _, irq) = unsafe { run(code, &mut cpu, &mut bus, &mem, 0, cap, false) };
++                let expected = match cap { 2 | 4 => cap - 1, _ => cap };
++                assert_eq!((n, cpu.pc, irq), (expected, pc + 2 * expected, false));
++                let r = if n < 3 { [0, 0] } else if n < 5 { [5, 6] } else { [7, 5] };
++                assert_eq!(&cpu.regs[..4], &[if n > 0 { 4 } else { 0 }, r[0], r[1], if n >= 6 { 9 } else { 0 }]);
++            }
++        }
++        let mut cpu = Cpu::new(pc);
++        bus.irq = true;
++        let (n, _, irq) = unsafe { run(code, &mut cpu, &mut bus, &mem, 0, 6, false) };
++        assert_eq!((n, cpu.pc, irq, cpu.regs[3]), (5, pc + 10, true, 0));
++        assert_eq!(unsafe { run(code, &mut cpu, &mut bus, &mem, 0, 6, true) }.0, 0);
++    }
++
++    #[cfg(target_arch = "aarch64")]
++    #[test]
++    fn cpu1_short_ram_entry_revalidates_code() {
++        let mut bus = Memory::new();
++        let mem = bus.jit_mem().unwrap();
++        let mut jit = Jit::new(false).unwrap();
++        jit.stops = true;
++        let code = hot(&mut jit, 0, 32, &[op(Fast::AddRI { d: 1, s: 1, v: 1 }); 4], &mem);
++        for (address, count) in [(128, 2), (129, 2), (34, 0)] {
++            bus.write8(address, 1);
++            let mut cpu = Cpu::new(32);
++            let n = unsafe { run(code, &mut cpu, &mut bus, &mem, 0, 2, false) }.0;
++            assert_eq!((n, cpu.pc, cpu.regs[1]), (count, 32 + 2 * count, count));
++        }
++    }
++
++    #[cfg(target_arch = "aarch64")]
++    #[test]
++    fn cpu1_short_transfer_commits_alias_before_tick_or_code_exit() {
++        use Fast::*;
++        let mut bus = Memory::new();
++        let mem = bus.jit_mem().unwrap();
++        let mut jit = Jit::new(false).unwrap();
++        jit.stops = true;
++        for (id, transfer) in [LdW { d: 1, b: 1, off: 0 }, StW { s: 1, b: 2, off: 0 }].into_iter().enumerate() {
++            let ops = [op(MovI { d: 1, v: MMIO }), op(transfer), op(MovI { d: 2, v: 3 }), op(Nop)];
++            let code = hot(&mut jit, id, 32, &ops, &mem);
++            for cap in [3, 4] {
++                let mut cpu = Cpu::new(32);
++                cpu.regs[2] = 96;
++                bus.mmio = 77;
++                bus.due = false;
++                bus.due_on_mmio = true;
++                let (n, _, _) = unsafe { run(code, &mut cpu, &mut bus, &mem, 0, cap, false) };
++                assert_eq!((n, cpu.pc, cpu.regs[2]), (2, 36, 96));
++                if id == 0 { assert_eq!(cpu.regs[1], 77); }
++                else { assert_eq!(bus.read32(96), MMIO); }
+             }
+         }
+     }
+--- a/fm1-core/src/lib.rs
++++ b/fm1-core/src/lib.rs
+@@ -986,10 +986,14 @@
+                         // (inside a construct: this prefix and no further, so no chaining on)
+                         let cap = if inside { (limit - n).min(insns) } else if open { budget - n } else { limit - n };
+                         let entry = pc;
+-                        // The native prefix cannot retire anything when it exceeds
+-                        // this exact cap. Interpret the tail directly. Keep profiled
+-                        // attempts observable and leave device tick checks in run.
+-                        let (k, slot, stop) = if cap < insns && self.stop_checks && !self.profile {
++                        // Whole ARM64 blocks can use the probe copy at initial
++                        // entry too. Preserve the interpreter path for partial
++                        // prefixes and inside predicated bodies and rep loops.
++                        // One tick cannot retire a whole pair. Avoid re-entering
++                        // a probe copy just to return at the very same PC.
++                        let short = cfg!(target_arch = "aarch64") && compiled_whole && !inside
++                            && (cap > 1 || (cap == 1 && !self.bops[start as usize].pair_head));
++                        let (k, slot, stop) = if cap < insns && !short && self.stop_checks && !self.profile {
+                             (0, std::ptr::null_mut(), false)
+                         } else {
+                             // SAFETY: code was compiled for this bus type and memory map

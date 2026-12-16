@@ -2,9 +2,10 @@
 
 ## Raspberry Pi 4 Model B
 
-See [0.3.12 CPU1 JIT measurements](PI4-CHAIN.md) for the current
+See [0.3.13 CPU1 slice measurements](PI4-SLICE.md) for the current
 CoralFlower results and [0.3.6 firmware profiles](PI4-CORAL.md) for the
-nine tuned defaults. See also [0.3.11 DSP arithmetic measurements](PI4-MATH.md),
+nine tuned defaults. See also [0.3.12 CPU1 JIT measurements](PI4-CHAIN.md),
+[0.3.11 DSP arithmetic measurements](PI4-MATH.md),
 [0.3.10 concurrent CPU measurements](PI4-DUAL.md),
 [0.3.9 parallel DSP measurements](PI4-PARALLEL.md),
 [0.3.8 DSP and worker measurements](PI4-DSP.md),
@@ -36,7 +37,7 @@ rustup target add aarch64-unknown-linux-gnu
 ~~~
 
 If several RackForge builds are present, pass `-Store` to select the
-matching packager. The 0.3.12 measurements used
+matching packager. The 0.3.13 measurements used
 `../rackforge/target/rf-fm1-ui/release/rackforge-store.exe`.
 
 The script applies the ARM64 JIT, DSP and CPU scheduling patches to local
@@ -105,9 +106,10 @@ host block. The render worker owns the machine and tracks the source phase.
 In the Pi build each queue entry contains two stereo source frames and the
 phase. The callback interpolates the output sample while the producer
 can emulate the next batch. Other builds queue the interpolated samples.
-On ARM64, CPU1 can stay in native code across wide integer additions
-and execute part of a linked flash block up to its cycle limit. Short
-calls that cannot enter the JIT start in the interpreter.
+On ARM64, CPU1 can stay in native code across wide integer additions.
+When a slice ends inside a compiled block, eligible flash and validated
+RAM blocks run up to the last complete operation or pair that fits.
+The interpreter handles a split pair, including its interrupt delay.
 The JIT recognizes a fixed-point interpolation and feedback
 loop. It processes complete iterations in order after checking the
 memory ranges, interrupt state and remaining cycle budget. The optional
