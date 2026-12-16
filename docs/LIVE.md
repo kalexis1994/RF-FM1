@@ -2,9 +2,10 @@
 
 ## Raspberry Pi 4 Model B
 
-See [0.3.13 CPU1 slice measurements](PI4-SLICE.md) for the current
+See [0.3.14 CPU0 and audio queue measurements](PI4-QUEUE.md) for the current
 CoralFlower results and [0.3.6 firmware profiles](PI4-CORAL.md) for the
-nine tuned defaults. See also [0.3.12 CPU1 JIT measurements](PI4-CHAIN.md),
+nine tuned defaults. See also [0.3.13 CPU1 slice measurements](PI4-SLICE.md),
+[0.3.12 CPU1 JIT measurements](PI4-CHAIN.md),
 [0.3.11 DSP arithmetic measurements](PI4-MATH.md),
 [0.3.10 concurrent CPU measurements](PI4-DUAL.md),
 [0.3.9 parallel DSP measurements](PI4-PARALLEL.md),
@@ -37,7 +38,7 @@ rustup target add aarch64-unknown-linux-gnu
 ~~~
 
 If several RackForge builds are present, pass `-Store` to select the
-matching packager. The 0.3.13 measurements used
+matching packager. The 0.3.14 measurements used
 `../rackforge/target/rf-fm1-ui/release/rackforge-store.exe`.
 
 The script applies the ARM64 JIT, DSP and CPU scheduling patches to local

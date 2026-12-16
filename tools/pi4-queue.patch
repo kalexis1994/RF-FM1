@@ -1,0 +1,332 @@
+--- a/fm1-core/src/lib.rs
++++ b/fm1-core/src/lib.rs
+@@ -57,6 +57,10 @@
+     fn write8(&mut self, addr: u32, value: u8);
+     fn write16(&mut self, addr: u32, value: u16);
+     fn write32(&mut self, addr: u32, value: u32);
++    /// Optional CPU0 word store followed by OR and AND-NOT of the
++    /// same mask. All three ticks must fit and have no side effects
++    /// beyond the output port. On refusal leave the bus untouched.
++    fn output_pulse(&mut self, _addr: u32, _data: u32, _mask: u32, _before: u32) -> bool { false }
+     /// One clock cycle passed (one instruction). True when something timed
+     /// is due, or a peripheral was touched, so the caller must service the
+     /// SoC before the next instruction. Buses without a clock never are.
+@@ -484,6 +488,15 @@
+             read(self.regs[(b & 15) as usize].wrapping_add(*off)) == Some(value)
+     }
+
++    /// Cheap rejection before preparing the timer and lookahead state
++    /// for every interrupt-handler block. A new poll can only start
++    /// at an already decoded NOP. A known poll can resume mid-loop.
++    #[inline(always)]
++    pub fn may_timer_wait(&self) -> bool {
++        self.timer_poll.is_some_and(|p| (p.pcs[0]..p.end_pc).contains(&self.pc)) ||
++            self.icache.get(icache_slot(self.pc)).is_some_and(|l| l.pc == self.pc && matches!(l.fast, Some(Fast::Nop)))
++    }
++
+     /// Batch queue-wait instructions in one CPU0 slice. The caller guarantees
+     /// stable RAM, immutable XIP and a side-effect-free monotonic counter
+     /// advancing by at most one count per tick until the supplied limit.
+--- a/fm1-core/src/jit.rs
++++ b/fm1-core/src/jit.rs
+@@ -807,6 +807,24 @@
+         ctx.brk = 1;
+     }
+     ctx.irq = 2;
++}
++}
++
++#[cfg(target_arch = "aarch64")]
++code_abi! {
++fn h_pulse<B: Bus>(ctx: *mut Ctx, addr: u32, data: u32, mask: u32, idx: u32) -> u32 {
++    // SAFETY: the same live CPU0 bus and context as h_write.
++    let ctx = unsafe { &mut *ctx };
++    let bus = unsafe { &mut *(ctx.bus as *mut B) };
++    let need = idx + ctx.extra;
++    if ctx.brk != 0 || ctx.inside != 0 || need < ctx.synced ||
++        !bus.output_pulse(addr, data, mask, need - ctx.synced) {
++        return 0;
++    }
++    stop_io(ctx);
++    ctx.synced = need + 2;
++    ctx.irq = 2;
++    1
+ }
+ }
+
+@@ -2411,6 +2429,17 @@
+     Some((d, a, b, c, sub))
+ }
+
++#[cfg(target_arch = "aarch64")]
++fn pulse_operands(store: &crate::BOp, up: &crate::BOp, down: &crate::BOp) -> Option<(u8, u8, u32)> {
++    if [store, up, down].iter().any(|o| o.glue || o.pair_head || o.careful) {
++        return None;
++    }
++    let Fast::StW { s, b, off: 0 } = store.fast else { return None };
++    let Fast::MemA4 { b: a, off: 0, op: Op::Or, rk: 1, rv: mask } = up.fast else { return None };
++    let Fast::MemA4 { b: c, off: 0, op: Op::AndNot, rk: 1, rv } = down.fast else { return None };
++    (a == b && c == b && mask == rv).then_some((b, s, mask))
++}
++
+ /// The ops of a block from pc0 (and an if-else block's then-part), and the chain off its end.
+ /// `probe`: the copy a runner's stretch runs when its stop pc lies inside the block
+ /// (`compile`): before each instruction after the first, at the stop pc (`STOPI` holds its
+@@ -2424,6 +2453,35 @@
+     let mut previous_glued = false;
+     let mut iter = ops.iter().peekable();
+     while let Some(op) = iter.next() {
++        // Serial data and its clock pulse share one bus call. Match
++        // whole plain instructions, independent of firmware and PC.
++        // The bus may refuse (wrong port, watched writes, timer edge).
++        if !g.stops && !profile && !probe && !previous_glued {
++            let mut look = iter.clone();
++            if let (Some(up), Some(down)) = (look.next(), look.next()) {
++                if let Some((b, s, mask)) = pulse_operands(op, up, down) {
++                    let done = g.a.label();
++                    g.ld_reg(1, b);
++                    g.ld_reg(2, s);
++                    g.a.mov32(3, mask);
++                    g.a.add_imm(4, DONE, ins);
++                    g.a.mov_x(0, CTX);
++                    g.call(h_pulse::<B> as *const () as u64);
++                    g.a.cbnz(0, done);
++                    // Both operands are already cached. These scalar
++                    // stores touch no other guest register or flags.
++                    for item in [op, up, down] {
++                        pc += item.len as u32;
++                        emit_op::<B>(g, item.fast, ins, pc, false);
++                        ins += 1;
++                        g.check_brk(pc, ins, insns(ops) - ins);
++                    }
++                    g.a.bind(done);
++                    iter = look;
++                    continue;
++                }
++            }
++        }
+         // Integer DSP taps use wrapping 32-bit arithmetic. The add must
+         // replace the product, and its other input must be the old value
+         // of a different register. Preserve both instruction boundaries
+@@ -2861,6 +2919,12 @@
+         }
+         fn write16(&mut self, a: u32, v: u16) { self.data[a as usize..a as usize+2].copy_from_slice(&v.to_le_bytes()); self.wrote(); }
+         fn write32(&mut self, a: u32, v: u32) { self.data[a as usize..a as usize+4].copy_from_slice(&v.to_le_bytes()); self.wrote(); }
++        fn output_pulse(&mut self, addr: u32, data: u32, mask: u32, before: u32) -> bool {
++            if addr != MMIO { return false; }
++            self.mmio = data & !mask;
++            self.due = before != 1;
++            true
++        }
+         fn tick_room(&self) -> u64 { 1000 }
+         fn next_tick_due(&self) -> bool { self.due }
+         fn irq_pending(&self) -> bool { self.irq }
+@@ -2876,6 +2940,30 @@
+         for _ in 0..HOT { j.entry::<Memory>(id, ops, &[], None, pc, mem, true, false); }
+         j.entry::<Memory>(id, ops, &[], None, pc, mem, true, false).unwrap().code
+     }
++    #[cfg(target_arch = "aarch64")]
++    #[test]
++    fn cpu0_native_pulse_and_watched_ram_fallback() {
++        use Fast::*;
++        let mut bus = Memory::new();
++        let mem = bus.jit_mem().unwrap();
++        let mut jit = Jit::new(false).unwrap();
++        let ops = [op(MovI { d: 0, v: 24 }), op(StW { s: 0, b: 1, off: 0 }),
++                   op(MemA4 { b: 1, off: 0, op: Op::Or, rk: 1, rv: 8 }),
++                   op(MemA4 { b: 1, off: 0, op: Op::AndNot, rk: 1, rv: 8 }),
++                   op(Mov { d: 3, s: 0 })];
++        let code = hot(&mut jit, 0, 0, &ops, &mem);
++        let mut cpu = Cpu::new(0);
++        cpu.regs[1] = MMIO;
++        let n = unsafe { run(code, &mut cpu, &mut bus, &mem, 0, 5, false) }.0;
++        assert_eq!((n, cpu.pc, cpu.regs[3], bus.mmio, bus.due), (5, 10, 24, 16, false));
++        // Same code, different base. The first write invalidates code,
++        // so the two following instructions must not run.
++        let mut cpu = Cpu::new(0);
++        cpu.regs[1] = 96;
++        let n = unsafe { run(code, &mut cpu, &mut bus, &mem, 0, 5, false) }.0;
++        assert_eq!((n, cpu.pc, bus.read32(96), bus.version), (2, 4, 24, 1));
++    }
++
+     #[cfg(target_arch = "aarch64")]
+     #[test]
+     fn cpu1_chain_carry_flags_and_aliases_match_interpreter() {
+--- a/fm1-soc/src/lib.rs
++++ b/fm1-soc/src/lib.rs
+@@ -1215,6 +1215,25 @@
+     fn irq_pending(&self) -> bool {
+         self.periph.any_pending()
+     }
++    fn output_pulse(&mut self, addr: u32, data: u32, mask: u32, before: u32) -> bool {
++        // PA_OUT reads its own latch. Nothing can change it between
++        // the three instructions, and each write is untimed. Preserve
++        // both edge clocks, even when the data already has a bit set.
++        if addr != 0x50000 || self.board != Board::Fm1 || self.gpio_writes.is_some()
++            || self.periph.tick_room() < before as u64 + 2 {
++            return false;
++        }
++        let p = &mut self.periph;
++        p.cycles += before as u64;
++        p.panel_port(addr, data);
++        p.cycles += 1;
++        p.panel_port(addr, data | mask);
++        p.cycles += 1;
++        p.panel_port(addr, data & !mask);
++        self.sfr_lo[0x50000 >> 2] = data & !mask;
++        true
++    }
++
+     fn jit_mem(&mut self) -> Option<fm1_core::JitMem> {
+         Some(fm1_core::JitMem {
+             ram: self.ram.as_mut_ptr(),
+@@ -1293,6 +1312,11 @@
+             }
+             return u32::from_le_bytes([self.xip[x], self.xip[x + 1], self.xip[x + 2], self.xip[x + 3]]);
+         }
++        // PA_OUT and PH_OUT read back the output latch, never the
++        // live row inputs. Use the same storage as boot and reset.
++        if matches!(addr, 0x50000 | 0x501c0) {
++            return self.sfr_lo[(addr >> 2) as usize];
++        }
+         if addr == 0x10804 {
+             return self.periph.read_t4_count();
+         }
+@@ -1355,6 +1379,11 @@
+         }
+         if o as u64 + 4 <= self.ram.len() as u64 {
+             return self.ram.write32(o as u32, value);
++        }
++        if matches!(addr, 0x50000 | 0x501c0) && self.board == Board::Fm1 && self.gpio_writes.is_none() {
++            self.periph.panel_port(addr, value);
++            self.sfr_lo[(addr >> 2) as usize] = value;
++            return;
+         }
+         self.write32_slow(addr, value)
+     }
+@@ -1795,6 +1824,57 @@
+             soc.read32(0x10804);
+         }
+         assert!(soc.periph.cycles > c, "core 0's polls skip as before");
++    }
++
++    #[test]
++    fn panel_pulse_matches_traced_port_writes() {
++        let mut batched = Soc::new(1 << 16, vec![0; 0x1000]);
++        let mut traced = Soc::new(1 << 16, vec![0; 0x1000]);
++        batched.gpio_writes = None;
++        traced.gpio_writes = Some(Default::default());
++        for soc in [&mut batched, &mut traced] {
++            soc.periph.next_due = 10000;
++        }
++        for i in 0..128u32 {
++            let data = (i * 193) & 0x61a;
++            let mask = if i % 17 == 16 { 2 } else { 8 };
++            for soc in [&mut batched, &mut traced] {
++                soc.write32(0x501c0, (i << 6) & 0x240);
++            }
++            assert!(batched.output_pulse(0x50000, data, mask, 3));
++            for (ticks, value) in [(3, data), (1, data | mask), (1, data & !mask)] {
++                traced.periph.cycles += ticks;
++                traced.write32(0x50000, value);
++            }
++            for a in [0x50000, 0x50004, 0x50044, 0x501c0] {
++                assert_eq!(batched.read32(a), traced.read32(a));
++            }
++            assert_eq!(batched.periph.led_peek(), traced.periph.led_peek());
++            assert_eq!(batched.periph.cycles, traced.periph.cycles);
++            assert_eq!(batched.periph.next_due, traced.periph.next_due);
++        }
++        assert_eq!(traced.gpio_writes.unwrap()[&0x50000], 384);
++    }
++
++    #[test]
++    fn panel_pulse_refusal_keeps_clock_and_latch() {
++        let mut soc = Soc::new(1 << 16, vec![0; 0x1000]);
++        soc.gpio_writes = None;
++        soc.write32(0x50000, 16);
++        let start = soc.periph.cycles;
++        soc.periph.next_due = start + 5;
++        assert!(!soc.output_pulse(0x50000, 0, 8, 3));
++        soc.periph.next_due += 1;
++        assert!(!soc.output_pulse(0x501c0, 0, 8, 3));
++        soc.gpio_writes = Some(Default::default());
++        assert!(!soc.output_pulse(0x50000, 0, 8, 3));
++        assert!(soc.gpio_writes.take().unwrap().is_empty());
++        soc.board = Board::Smk37;
++        assert!(!soc.output_pulse(0x50000, 0, 8, 3));
++        assert_eq!(soc.periph.cycles, start);
++        assert_eq!(soc.read32(0x50000), 16);
++        soc.board = Board::Fm1;
++        assert!(soc.output_pulse(0x50000, 0, 8, 3));
+     }
+
+     #[test]
+--- a/fm1-soc/src/machine.rs
++++ b/fm1-soc/src/machine.rs
+@@ -834,7 +834,10 @@
+         cpu.pc_win = soc.pc_windows();
+     }
+     soc.periph.in_isr = !cpu.irq_levels.is_empty();
+-    if soc.periph.any_pending() {
++    // The priority field is three bits. When even level seven is
++    // masked, skip scanning the interrupt sources without clearing
++    // any source. A later unmask takes the normal path.
++    if soc.periph.any_pending() && cpu.irq_ready(7) {
+         if let Some((irq, prio)) = soc.pending_irq() {
+             if cpu.irq_ready(prio) {
+                 let handler = soc.read32(VEC_BASE + 4 * irq as u32);
+@@ -899,7 +902,7 @@
+         // stay raised
+         let exact = soc.xip_cache.is_none() && !soc.strict_align && !cpu.cost_model;
+         if exact && soc.loop_skip.enabled && soc.cpu1_running && soc.periph.in_isr &&
+-           !soc.cpu1_release && soc.waits[0].is_none() {
++           !soc.cpu1_release && soc.waits[0].is_none() && cpu.may_timer_wait() {
+             // cpu0_between already took any deliverable interrupt. These
+             // ten ops cannot change masks or raise new requests.
+             let room = (n - done).min(SLICE).min(soc.periph.tick_room().min(SLICE as u64) as u32 + 1);
+--- a/fm1-soc/src/periph.rs
++++ b/fm1-soc/src/periph.rs
+@@ -1264,10 +1264,7 @@
+                 self.pa_out = v;
+             }
+             0x501c0 if self.board == crate::Board::Smk37 => self.ph_out = v,
+-            0x50000 => {
+-                self.led_credit();
+-                self.pa_write(v);
+-            }
++            0x50000 | 0x501c0 => self.panel_port(addr, v),
+             // (also kept as plain SFRs: the rows' readings need them)
+             0x50008 => {
+                 self.pa_dir = v;
+@@ -1285,10 +1282,6 @@
+                 self.pa_hd = v;
+                 return false;
+             }
+-            0x501c0 => {
+-                self.led_credit();
+-                self.ph_out = v;
+-            }
+             _ => return false,
+         }
+         true
+@@ -1298,6 +1291,19 @@
+     // LED lines PA9, PA10, PH6, PH9 light the LED in the latched column on
+     // row bit 1, 2, 3, 4 (hal/fm1_input.h fm1__led_lines); the LED belongs to
+     // the key or button at that (row, column) of the matrix.
++
++    // Neither FM-1 port schedules an event. Charge the previous LED
++    // state at the edge itself, before modifying data or the latch.
++    #[inline(always)]
++    pub(crate) fn panel_port(&mut self, addr: u32, value: u32) {
++        self.led_credit();
++        if addr == 0x50000 {
++            self.pa_write(value);
++        } else {
++            debug_assert_eq!(addr, 0x501c0);
++            self.ph_out = value;
++        }
++    }
+
+     fn led_credit(&mut self) {
+         let dt = self.cycles - self.led_last;

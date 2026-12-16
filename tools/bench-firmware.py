@@ -123,6 +123,9 @@ def run(dll, args, item):
         stress = round(args.stress / step)
         pre = round(1.8 / step) if drums else period * args.notes
         onsets, calls, late = [], [], []
+        short_runs = []
+        consecutive = 0
+        previous_gaps = int(get(3))
         pending = transport = None
         pcm_hash = hashlib.sha256() if args.pcm_hash else None
         background = peak = 0.
@@ -131,14 +134,15 @@ def run(dll, args, item):
             k = i - pre
             offset = i % period
             if k >= 0 and not drums:
-                batch[0] = Event(0, 3, (B * 3)(0xe0, k % 128, 48 + k % 32))
-                block.count = 1
+                if not args.no_bend:
+                    batch[0] = Event(0, 3, (B * 3)(0xe0, k % 128, 48 + k % 32))
+                    block.count = 1
                 if k % beat in (0, beat - 2):
                     on = k % beat == 0
                     for j, pitch in enumerate((0, 4, 7, 12)):
                         key = 48 + (k // beat) % 12 + pitch
-                        batch[j+1] = Event(0, 3, (B * 3)(0x90 if on else 0x80, key, 100 if on else 0))
-                    block.count = 5
+                        batch[block.count + j] = Event(0, 3, (B * 3)(0x90 if on else 0x80, key, 100 if on else 0))
+                    block.count += 4
             elif not drums and offset in (first, first + round(.18 / step)):
                 on = offset == first
                 batch[0] = Event(frames // 3, 3, (B * 3)(0x90 if on else 0x80, 60, 100 if on else 0))
@@ -168,6 +172,14 @@ def run(dll, args, item):
             late.append((t - due) * 1000)
             if get(7) == 2:
                 raise RuntimeError('Worker stopped')
+            if args.gap_stats:
+                gaps_now = int(get(3))
+                if gaps_now > previous_gaps:
+                    consecutive += 1
+                elif consecutive:
+                    short_runs.append(consecutive)
+                    consecutive = 0
+                previous_gaps = gaps_now
             if pcm_hash is not None:
                 pcm_hash.update(pcm)
             if i < first:
@@ -194,6 +206,17 @@ def run(dll, args, item):
         wall = time.monotonic() - wall_start
         cpu = worker_seconds() - cpu_start
         details = {}
+        if args.no_bend and not drums:
+            details['pitch_bend'] = False
+        if args.gap_stats:
+            if consecutive:
+                short_runs.append(consecutive)
+            # Include the partially filled callback. These durations bound
+            # the affected host time, including audio that did make it out.
+            details.update(gap_runs=len(short_runs),
+                           max_run_ms=round(max(short_runs, default=0) * step * 1000, 2),
+                           mean_run_ms=round(statistics.mean(short_runs) * step * 1000, 2)
+                           if short_runs else 0)
         if args.thread_stats:
             details["workers"] = worker_usage(workers, worker_snapshot())
         return dict(**details, name=item['name'], version=item['version'], block=frames, lead=get(9),
@@ -223,6 +246,10 @@ if __name__ == '__main__':
     parser.add_argument('--interval', type=float, default=1.8)
     parser.add_argument('--stress', type=int, default=8)
     parser.add_argument('--pcm-hash', action='store_true', help='Hash post-ready stereo PCM for regression tests')
+    parser.add_argument('--gap-stats', action='store_true',
+                        help='Group consecutive incomplete callbacks and report their duration')
+    parser.add_argument('--no-bend', action='store_true',
+                        help='Play the same chords without continuous pitch bend')
     parser.add_argument('--no-panel', action='store_true')
     parser.add_argument('--thread-stats', action='store_true',
                         help='Sample Linux worker CPU time and core IDs at stress boundaries')

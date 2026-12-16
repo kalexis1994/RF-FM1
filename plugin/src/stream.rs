@@ -16,6 +16,18 @@ type Stereo = [f32; 2];
 const BURST: usize = 64;
 const MAX_QUEUE: usize = 32768;
 
+// A single delayed render burst should not silence the whole lead.
+// If another underrun follows soon, rebuild the full reserve instead
+// of repeatedly restarting on too little audio.
+#[cfg(feature = "pi4-jit")]
+fn recovery_frames(target: usize, block: usize, played: u64, rate: u32) -> usize {
+    if played < u64::from(rate) / 4 {
+        target
+    } else {
+        target.min(block.saturating_mul(2).max(target.div_ceil(2)))
+    }
+}
+
 struct Shared {
     stop: AtomicBool,
     epoch: AtomicU32,
@@ -304,6 +316,8 @@ pub struct Stream {
     last_due: u64,
     probe: Probe,
     refilling: bool,
+    #[cfg(feature = "pi4-jit")]
+    last_gap: u64,
     pub gaps: u32,
     pub notes: u32,
     pub dropped: u32,
@@ -370,6 +384,8 @@ impl Stream {
             last_due: 0,
             probe: Probe::default(),
             refilling: false,
+            #[cfg(feature = "pi4-jit")]
+            last_gap: 0,
             gaps: 0,
             notes: 0,
             dropped: 0,
@@ -413,6 +429,10 @@ impl Stream {
     pub fn reset(&mut self) {
         self.epoch = self.epoch.wrapping_add(1).max(1);
         self.refilling = false;
+        #[cfg(feature = "pi4-jit")]
+        {
+            self.last_gap = 0;
+        }
         self.taken = 0;
         self.last_due = 0;
         self.probe = Probe::default();
@@ -497,6 +517,16 @@ impl Stream {
                 return;
             }
         }
+        #[cfg(feature = "pi4-jit")]
+        if self.refilling && !discarded && self.shared.ready.load(Acquire) != self.epoch {
+            // Only the consumer can drain this epoch. No early start
+            // during initial warmup or a reset. Keep the producer target
+            // and MIDI scheduling unchanged.
+            let resume = recovery_frames(target, self.block, self.taken - self.last_gap, self.rate);
+            if self.audio.slots() >= resume {
+                self.shared.ready.store(self.epoch, Release);
+            }
+        }
         if self.meter(7) != 1. {
             if self.refilling {
                 self.gaps = self.gaps.saturating_add(1);
@@ -508,6 +538,10 @@ impl Stream {
             return;
         }
         let mut next = 0;
+        #[cfg(feature = "pi4-jit")]
+        if self.refilling {
+            self.last_gap = self.taken;
+        }
         let available = self.audio.slots().min(output.len());
         // Publish one read index per block. The producer can refill while
         // the callback measures the onset in the host-owned output buffer.
@@ -571,6 +605,99 @@ fn channel_message(e: &MidiEventV1) -> Option<([u8; 3], usize)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(feature = "pi4-jit")]
+    #[test]
+    fn recovery_preserves_startup_and_repeated_gap_reserve() {
+        assert_eq!(recovery_frames(1344, 256, 0, 48000), 1344);
+        assert_eq!(recovery_frames(1344, 256, 11999, 48000), 1344);
+        assert_eq!(recovery_frames(1344, 256, 12000, 48000), 672);
+        assert_eq!(recovery_frames(1344, 480, 12000, 48000), 960);
+        assert_eq!(recovery_frames(256, 256, 12000, 48000), 256);
+    }
+
+    #[cfg(feature = "pi4-jit")]
+    #[test]
+    fn callback_recovers_once_then_waits_for_full_queue_and_respects_reset() {
+        // Drive both ends by hand so a worker cannot hide an underrun.
+        let (mut tx, audio) = RingBuffer::new(2048);
+        let (events, mut rx) = RingBuffer::new(8);
+        let (actions, _ui) = RingBuffer::new(8);
+        let mut stream = Stream {
+            shared: Arc::new(Shared {
+                stop: false.into(),
+                epoch: 1.into(),
+                target: 960.into(),
+                clock: 55.into(),
+                master: 900.into(),
+                misses: 0.into(),
+                ready: 1.into(),
+                progress: 100.into(),
+                failed: false.into(),
+            }),
+            thread: None,
+            events,
+            actions,
+            audio,
+            rate: 48000,
+            epoch: 1,
+            taken: 12000,
+            last_due: 0,
+            probe: Probe::default(),
+            refilling: false,
+            last_gap: 0,
+            gaps: 0,
+            notes: 0,
+            dropped: 0,
+            block: 0,
+        };
+        let mut feed = |n, epoch| {
+            for _ in 0..n {
+                assert!(
+                    tx.push((
+                        epoch,
+                        Interpolation {
+                            pair: [[16384; 2]; 2],
+                            phase: 0
+                        }
+                    ))
+                    .is_ok()
+                );
+            }
+        };
+        let mut out = [[0.; 2]; 240];
+        feed(40, 1);
+        stream.process(&mut out, &[], 20);
+        assert_eq!((out[39], out[40], stream.gaps), ([0.5; 2], [0.; 2], 1));
+        feed(480, 1);
+        let note = MidiEventV1 {
+            frame: 3,
+            length: 3,
+            data: [0x90, 60, 100],
+        };
+        stream.process(&mut out, &[note], 20);
+        assert_eq!(out, [[0.5; 2]; 240]);
+        assert_eq!(rx.pop().unwrap().at, 12040 + 960 + 3);
+        stream.process(&mut out, &[], 20);
+        stream.process(&mut out, &[], 20);
+        feed(480, 1);
+        stream.process(&mut out, &[], 20);
+        assert_eq!(
+            (out[0], stream.gaps, stream.audio.slots()),
+            ([0.; 2], 3, 480)
+        );
+        feed(480, 1);
+        stream.process(&mut out, &[], 20);
+        assert_eq!(out, [[0.5; 2]; 240]);
+        stream.reset();
+        feed(480, 2);
+        stream.process(&mut out, &[], 20);
+        assert_eq!(
+            (out[0], stream.taken, stream.audio.slots()),
+            ([0.; 2], 0, 480)
+        );
+        assert_eq!(stream.meter(7), 0.);
+    }
+
     #[test]
     fn batches_match_one_frame_at_a_time_without_reading_past_midi() {
         fn sample(i: usize) -> [i16; 2] {
