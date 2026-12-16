@@ -1,0 +1,753 @@
+--- a/fm1-core/src/jit_a64.rs
++++ b/fm1-core/src/jit_a64.rs
+@@ -182,7 +182,6 @@
+     pub fn msub(&mut self, rd: Reg, rn: Reg, rm: Reg, ra: Reg) { self.e(0x1b00_8000 | rm << 16 | ra << 10 | rn << 5 | rd); }
+     pub fn and(&mut self, rd: Reg, rn: Reg, rm: Reg) { self.e(0x0a00_0000 | rm << 16 | rn << 5 | rd); }
+     pub fn orr(&mut self, rd: Reg, rn: Reg, rm: Reg) { self.e(0x2a00_0000 | rm << 16 | rn << 5 | rd); }
+-    pub fn orr_lsl(&mut self, rd: Reg, rn: Reg, rm: Reg, sh: u32) { self.e(0x2a00_0000 | rm << 16 | sh << 10 | rn << 5 | rd); }
+     pub fn orr_x(&mut self, rd: Reg, rn: Reg, rm: Reg) { self.e(0xaa00_0000 | rm << 16 | rn << 5 | rd); }
+     pub fn eor(&mut self, rd: Reg, rn: Reg, rm: Reg) { self.e(0x4a00_0000 | rm << 16 | rn << 5 | rd); }
+     pub fn bic(&mut self, rd: Reg, rn: Reg, rm: Reg) { self.e(0x0a20_0000 | rm << 16 | rn << 5 | rd); }
+@@ -192,6 +191,11 @@
+     pub fn and_mask(&mut self, rd: Reg, rn: Reg, ones: u32, shift: u32) {
+         debug_assert!((1..=31).contains(&ones) && ones + shift <= 32);
+         self.e(0x1200_0000 | ((32 - shift) & 31) << 16 | (ones - 1) << 10 | rn << 5 | rd);
++    }
++    /// Insert low source bits into a 32-bit accumulator, preserving the rest.
++    pub fn bfi(&mut self, rd: Reg, rn: Reg, shift: u32, width: u32) {
++        debug_assert!(width > 0 && shift + width <= 32);
++        self.e(0x3300_0000 | ((32 - shift) & 31) << 16 | (width - 1) << 10 | rn << 5 | rd);
+     }
+     pub fn tst_mask(&mut self, rn: Reg, ones: u32, shift: u32) {
+         debug_assert!((1..=31).contains(&ones) && ones + shift <= 32);
+--- a/fm1-core/src/jit.rs
++++ b/fm1-core/src/jit.rs
+@@ -1150,11 +1150,20 @@
+             Op::Or => self.a.orr(dst, lhs, rhs),
+             Op::Xor => self.a.eor(dst, lhs, rhs),
+             Op::Mul => self.a.mul(dst, lhs, rhs),
+-            Op::Shl | Op::Shr | Op::Sar => {
+-                self.a.mov(0, lhs);
+-                if rhs != 1 { self.a.mov(1, rhs); }
+-                self.alu(op);
+-                self.a.mov(dst, 0);
++            Op::Shl | Op::Shr => {
++                // A guest count of 32..255 shifts out the whole operand.
++                self.a.and_mask(1, rhs, 8, 0);
++                self.a.cmp_imm(1, 31);
++                if matches!(op, Op::Shl) { self.a.lslv(dst, lhs, 1); }
++                else { self.a.lsrv(dst, lhs, 1); }
++                self.a.csel(dst, dst, ZR, AC::Ls);
++            }
++            Op::Sar => {
++                self.a.and_mask(1, rhs, 8, 0);
++                self.a.movz(9, 31, 0);
++                self.a.cmp_imm(1, 31);
++                self.a.csel(1, 1, 9, AC::Ls);
++                self.a.asrv(dst, lhs, 1);
+             }
+         }
+     }
+@@ -1163,9 +1172,7 @@
+     fn set_carry(&mut self) {
+         let flags = std::mem::offset_of!(Cpu, flags) as u32;
+         self.a.ldr(2, CPU, flags);
+-        self.a.mov32(3, crate::F_C);
+-        self.a.bic(2, 2, 3);
+-        self.a.orr_lsl(2, 2, 1, crate::F_C.trailing_zeros());
++        self.a.bfi(2, 1, crate::F_C.trailing_zeros(), 1);
+         self.a.str(2, CPU, flags);
+     }
+
+@@ -1577,14 +1584,19 @@
+     /// known since the last helper).
+     /// (`rest`: instructions left in the block, as `check_brk`)
+     fn check_pair(&mut self, next_pc: u32, count: u32, rest: u32) {
+-        let go = self.a.label();
++        // Repeated DSP pairs generally have no pending IRQ. Keep their
++        // register spill and interrupt helper off the arithmetic path.
++        let (go, poll) = (self.a.label(), self.a.label());
+         self.a.ldr_x(9, CTX, OFF_BRK); // brk | irq << 32
+-        self.a.cbz_x(9, go);
++        self.a.cbnz_x(9, poll);
++        self.a.cold(true);
++        self.a.bind(poll);
+         self.a.mov_x(0, CTX);
+         self.call(self.h_pair);
+         self.a.cbz(0, go);
+         self.rest(rest);
+         self.exit_imm(next_pc, count);
++        self.a.cold(false);
+         self.a.bind(go);
+     }
+ }
+@@ -1627,8 +1639,7 @@
+         }
+         Fast::Alu3I { d, a, v, op } => {
+             let lhs = g.read_reg(a);
+-            g.a.mov32(1, v);
+-            g.binary(op, d, lhs, 1);
++            g.binary_imm(op, d, lhs, v);
+         }
+         Fast::Alu2 { d, b, op } => {
+             let lhs = g.read_reg(d);
+@@ -1666,12 +1677,12 @@
+             }
+         }
+         Fast::MinMax { d, a, b, kind } => {
+-            g.ld_reg(0, a);
+-            g.ld_reg(1, b);
+-            g.a.cmp(0, 1);
++            let lhs = g.read_reg(a);
++            let rhs = g.read_reg(b);
++            let out = g.write_reg(d);
++            g.a.cmp(lhs, rhs);
+             let c = match kind { 0 => AC::Lt, 1 => AC::Gt, 2 => AC::Lo, _ => AC::Hi };
+-            g.a.csel(0, 0, 1, c);
+-            g.st_reg(0, d);
++            g.a.csel(out, lhs, rhs, c);
+         }
+         // ---- branches (always a block's last op)
+         Fast::BrI { a, v, cond, target } => {
+@@ -1716,8 +1727,12 @@
+             let t = g.a.label();
+             let lhs = g.read_reg(r);
+             let dst = g.write_reg(r);
+-            g.a.sub_imm(dst, lhs, 1);
+-            g.cmp_imm(dst, v);
++            if v == 0 && matches!(cond, Cond::Ne | Cond::Eq) {
++                g.a.subs_imm(dst, lhs, 1);
++            } else {
++                g.a.sub_imm(dst, lhs, 1);
++                g.cmp_imm(dst, v);
++            }
+             g.a.b_cond(acond(cond), t);
+             g.chain(next_pc, count);
+             g.a.bind(t);
+@@ -1864,18 +1879,18 @@
+             g.ld_reg(0, b);
+             g.load(w, signed, idx);
+             g.st_reg(0, d);
+-            g.ld_reg(0, b); // (after the load wrote d, as the interpreter)
+-            g.add_imm(0, 0, inc);
+-            g.st_reg(0, b);
++            let old = g.read_reg(b); // after the load wrote d
++            let dst = g.write_reg(b);
++            g.add_imm(dst, old, inc);
+             bus_used = true;
+         }
+         Fast::StPost { s, b, w, inc } => {
+             g.ld_reg(0, b);
+             g.ld_reg(1, s);
+             g.store(w, idx);
+-            g.ld_reg(0, b);
+-            g.add_imm(0, 0, inc);
+-            g.st_reg(0, b);
++            let old = g.read_reg(b);
++            let dst = g.write_reg(b);
++            g.add_imm(dst, old, inc);
+             bus_used = true;
+         }
+         // (i 16: the immediate increment; else register i's)
+@@ -1998,11 +2013,12 @@
+         Fast::BitIns { d, s, p, l } => {
+             // (a width of 0 changes nothing, `bit_insert`)
+             let (p, l) = (p as u32 & 31, l as u32 & 31);
+-            let mask = (1u32 << l) - 1;
+-            g.ld_reg(0, s); g.ld_reg(1, d);
+-            g.a.mov32(2, mask); g.a.and(0, 0, 2); g.a.lsl_imm(0, 0, p);
+-            g.a.mov32(2, !(mask << p)); g.a.and(1, 1, 2); g.a.orr(0, 0, 1);
+-            g.st_reg(0, d);
++            if l != 0 {
++                let src = g.read_reg(s);
++                g.read_reg(d);
++                let dst = g.write_reg(d);
++                g.a.bfi(dst, src, p, l.min(32 - p));
++            }
+         }
+         Fast::PushRets { n } | Fast::PopPc { n } => {
+             // A DSP call saves a contiguous window followed by the return
+@@ -2175,17 +2191,17 @@
+             if raw & (1 << 28) != 0 { g.a.smull(0, lhs, rhs); }
+             else { g.a.umull(0, lhs, rhs); }
+             if raw & 255 != 0xf8 {
+-                g.ld_reg(1, lo);
+-                g.ld_reg(2, lo + 1);
+-                g.a.add_x_lsl(1, 1, 2, 32);
++                let low = g.read_reg(lo);
++                let high = g.read_reg(lo + 1);
++                g.a.add_x_lsl(1, low, high, 32);
+                 if raw & 255 == 0xfc { g.a.adds_x(0, 1, 0); }
+                 else { g.a.subs_x(0, 1, 0); }
+                 g.a.cset(1, AC::Hs);
+                 g.set_carry();
+             }
+             g.st_reg(0, lo);
+-            g.a.lsr_imm_x(1, 0, 32);
+-            g.st_reg(1, lo + 1);
++            let high = g.write_reg(lo + 1);
++            g.a.lsr_imm_x(high, 0, 32);
+         }
+         Fast::Raw { route: 21, raw } if raw & 255 == 0xd0 && (raw >> 26) & 3 != 1 => {
+             let lo = ((raw >> 29) * 2) as u8;
+@@ -2193,19 +2209,18 @@
+             let n = ((raw >> 16) & 15) | ((raw >> 24) & 3) << 4;
+             // The immediate encoding of zero denotes 64, unlike ARM shifts.
+             let n = if n == 0 { 64 } else { n };
+-            g.ld_reg(0, lo);
+-            g.ld_reg(1, lo + 1);
+-            g.a.add_x_lsl(0, 0, 1, 32);
++            let low = g.read_reg(lo);
++            let high = g.read_reg(lo + 1);
++            g.a.add_x_lsl(0, low, high, 32);
+             g.a.lsr_imm_x(1, 0, if op == 0 { 64 - n } else { n - 1 });
+-            g.a.and_mask(1, 1, 1, 0);
+             g.set_carry();
+             if op == 3 { g.a.asr_imm_x(0, 0, n.min(63)); }
+             else if n == 64 { g.a.mov32(0, 0); }
+             else if op == 0 { g.a.lsl_imm_x(0, 0, n); }
+             else { g.a.lsr_imm_x(0, 0, n); }
+             g.st_reg(0, lo);
+-            g.a.lsr_imm_x(1, 0, 32);
+-            g.st_reg(1, lo + 1);
++            let high = g.write_reg(lo + 1);
++            g.a.lsr_imm_x(high, 0, 32);
+         }
+         // rev8 / rev16 / revs (exec_raw's route 22: d bits 28-31, the source 24-27, the form
+         // 22-23; popcnt, form 3, stays with the executor)
+@@ -2303,6 +2318,32 @@
+     bus_used
+ }
+
++// Normalize register operands before considering a wrapping multiply-add.
++// A subtract can fuse only in the order accumulator minus product.
++#[cfg(target_arch = "aarch64")]
++fn mac_operands(mul: Fast, acc: Fast) -> Option<(u8, u8, u8, u8, bool)> {
++    fn regs(f: Fast) -> Option<(u8, u8, u8, Op)> {
++        let (d, a, b, op) = match f {
++            Fast::Alu2 { d, b, op } => (d, d, b, op),
++            Fast::Alu3 { d, a, b, op } => (d, a, b, op),
++            Fast::A4 { d, s, rk: 0, rv, op } => (d, s, rv as u8, op),
++            _ => return None,
++        };
++        Some((d & 15, a & 15, b & 15, op))
++    }
++    let (d, a, b, Op::Mul) = regs(mul)? else { return None };
++    let (dst, l, r, op) = regs(acc)?;
++    if d != dst || l == r { return None; }
++    let (c, sub) = match op {
++        Op::Add if l == d => (r, false),
++        Op::Add if r == d => (l, false),
++        Op::RSub if l == d => (r, true),
++        Op::Sub if r == d => (l, true),
++        _ => return None,
++    };
++    Some((d, a, b, c, sub))
++}
++
+ /// The ops of a block from pc0 (and an if-else block's then-part), and the chain off its end.
+ /// `probe`: the copy a runner's stretch runs when its stop pc lies inside the block
+ /// (`compile`): before each instruction after the first, at the stop pc (`STOPI` holds its
+@@ -2321,19 +2362,18 @@
+         // of a different register. Preserve both instruction boundaries
+         // for probe copies and leave all paired operations alone.
+         if !probe && !previous_glued && !op.pair_head && !op.glue {
+-            if let (Fast::Alu2 { d, b, op: Op::Mul }, Some(next)) = (op.fast, iter.peek()) {
+-                if let Fast::Alu2 { d: dst, b: acc, op: Op::Add } = next.fast {
+-                    if dst == d && acc != d && !next.pair_head && !next.glue {
+-                        let x = g.read_reg(d);
+-                        let y = g.read_reg(b);
+-                        let z = g.read_reg(acc);
+-                        let out = g.write_reg(d);
+-                        g.a.madd(out, x, y, z);
+-                        pc += op.len as u32 + next.len as u32;
+-                        ins += 2;
+-                        iter.next();
+-                        continue;
+-                    }
++            if let Some(next) = iter.peek().filter(|n| !n.pair_head && !n.glue) {
++                if let Some((d, a, b, c, sub)) = mac_operands(op.fast, next.fast) {
++                    let x = g.read_reg(a);
++                    let y = g.read_reg(b);
++                    let z = g.read_reg(c);
++                    let out = g.write_reg(d);
++                    if sub { g.a.msub(out, x, y, z); }
++                    else { g.a.madd(out, x, y, z); }
++                    pc += op.len as u32 + next.len as u32;
++                    ins += 2;
++                    iter.next();
++                    continue;
+                 }
+             }
+         }
+@@ -2467,6 +2507,9 @@
+     g.a.mov_x(FLAGS, 5);
+     g.a.movz(DONE, 0, 0);
+     g.ram_window();
++    // stop_pc is set by the scheduler for the duration of this stretch.
++    // x24 is callee-saved, including across the DSP and bus helpers.
++    if g.stops { g.a.ldr(KEEP2, CPU, off_stop_pc()); }
+     let body = g.a.here();
+     if probe_ok {
+         g.a.movz(STOPI, 0, 0);
+@@ -2479,8 +2522,7 @@
+     if let Some(whole) = stops {
+         let (go, stop) = (g.a.label(), g.a.label());
+         g.a.cbz(DONE, go);
+-        g.a.ldr(9, CPU, off_stop_pc());
+-        g.a.cbz(9, go);
++        g.a.cbz(KEEP2, go);
+         if whole {
+             let bytes: u32 = ops.iter().map(|o| o.len as u32).sum();
+             let (compare, on) = (g.a.label(), g.a.label());
+@@ -2492,7 +2534,7 @@
+             // every 7 instructions). The registers are all in memory at a block's entry.
+             // Most chained blocks do not start at the probe PC. Keep the
+             // full register comparison out of their instruction cache lines.
+-            g.a.subs(9, 9, 4);
++            g.a.subs(9, KEEP2, 4);
+             g.a.b_cond(AC::Eq, compare);
+             g.a.cold(true);
+             g.a.bind(compare);
+@@ -2563,7 +2605,7 @@
+     }
+
+     #[cfg(all(target_arch = "aarch64", target_os = "linux"))]
+-    if !profile && then.is_empty() { dsp::emit(&mut g, ops, pc0); }
++    if !profile && then.is_empty() { dsp::emit(&mut g, ops, swaps, pc0); }
+     emit_ops::<B>(&mut g, ops, swaps, then, pc0, profile, false);
+     if let Some(l) = probe_l {
+         // the copy for a stop pc inside the block: which instruction it is (`STOPI`), else
+@@ -2572,14 +2614,13 @@
+         g.rc = RegCache::default();
+         g.probe_copy = Some(insns(ops));
+         let start = g.a.label();
+-        g.a.ldr(9, CPU, off_stop_pc());
+         let mut q = pc0;
+         let mut offset = 0;
+         for (i, op) in ops.iter().enumerate() {
+             if i > 0 && !ops[i - 1].glue {
+                 let next = g.a.label();
+                 g.a.mov32(4, q);
+-                g.a.cmp(9, 4);
++                g.a.cmp(KEEP2, 4);
+                 g.a.b_cond(AC::Ne, next);
+                 g.a.movz(STOPI, offset, 0);
+                 g.a.b(start);
+@@ -2714,6 +2755,131 @@
+                 assert_eq!(cpu.sp, 256);
+                 assert_eq!(cpu.regs[range.clone()], values[range]);
+             }
++        }
++    }
++
++    #[cfg(all(target_arch = "aarch64", target_os = "linux"))]
++    #[test]
++    fn dsp_filter_matches_linked_scalar_including_pair_and_interrupt() {
++        use Fast::*;
++        let pc = 0x0200_0100;
++        let mut ops = [
++            LdPost { d: 7, b: 5, w: 2, signed: true, inc: 2 },
++            LdPost { d: 14, b: 6, w: 2, signed: true, inc: 2 },
++            A4 { d: 1, s: 14, op: Op::Sub, rk: 0, rv: 7 },
++            BitExt { d: 4, s: 3, p: 5, l: 8, signed: false },
++            Alu2 { d: 1, b: 4, op: Op::Mul },
++            SarI { d: 4, s: 1, n: 31 },
++            Ext { d: 4, s: 4, part: 0, signed: false },
++            Alu2 { d: 1, b: 4, op: Op::Add },
++            SarI { d: 1, s: 1, n: 8 },
++            A4 { d: 4, s: 7, op: Op::Sub, rk: 0, rv: 12 },
++            Alu2 { d: 1, b: 4, op: Op::Add },
++            Alu2 { d: 1, b: 8, op: Op::Mul },
++            Alu2 { d: 1, b: 2, op: Op::Add },
++            SarI { d: 2, s: 1, n: 15 },
++            Alu2 { d: 12, b: 2, op: Op::Add },
++            A4 { d: 2, s: 12, op: Op::Sub, rk: 0, rv: 13 },
++            Alu2 { d: 2, b: 15, op: Op::Mul },
++            A4 { d: 4, s: 2, op: Op::Add, rk: 0, rv: 9 },
++            SarI { d: 2, s: 4, n: 15 },
++            Alu2 { d: 13, b: 2, op: Op::Add },
++            A4 { d: 2, s: 12, op: Op::Sub, rk: 0, rv: 13 },
++            Swap { idx: 0 },
++            A4 { d: 9, s: 4, op: Op::And, rk: 0, rv: 11 },
++            LdWSp { d: 1, off: 88 },
++            Alu2 { d: 3, b: 1, op: Op::Add },
++            DecBr { r: 10, cond: Cond::Ne, v: 0, target: pc }
++        ].map(op);
++        ops[21].careful = true;
++        ops[21].pair_head = true;
++        ops[21].len = 8;
++        let swaps = [(A4 { d: 2, s: 1, op: Op::And, rk: 0, rv: 11 },
++                      StPost { s: 2, b: 0, w: 4, inc: 4 }, 4)];
++        let machine = |scalar| {
++            let mut bus = Memory::new();
++            bus.window = 8192;
++            bus.flags = vec![0; 2049];
++            bus.data = (0..8192u32).map(|i| (i.wrapping_mul(0x7f4a7c15) >> 24) as u8).collect();
++            let mem = bus.jit_mem().unwrap();
++            let mut jit = Jit::new(scalar).unwrap();
++            for _ in 0..HOT { jit.entry::<Memory>(0, &ops, &swaps, None, pc, &mem, true, false); }
++            let prefix = jit.entry::<Memory>(0, &ops, &swaps, None, pc, &mem, true, false).unwrap();
++            let mut cpu = Cpu::new(pc);
++            cpu.jit = Some(Box::new(jit));
++            cpu.sp = 1024;
++            cpu.flags = 13;
++            cpu.regs = [4000, 0, 32767, 0xffffff80, 0, 2048, 2050, 0,
++                        0xfffeedab, 3071, 32, 32767, 0x7ffffff0, 0x80000001, 0, 0x8abcdef0];
++            // Enter the scalar pair once. Its branch points back at this exact body.
++            let (k, slot, _) = unsafe { run(prefix.code, &mut cpu, &mut bus, &mem, 0, 27, false) };
++            assert_eq!(k, 27);
++            assert_eq!(cpu.pc, pc);
++            assert!(!slot.is_null());
++            unsafe { link(slot, prefix.body); }
++            (cpu, bus, mem, prefix.code)
++        };
++        for irq in [false, true] {
++            let (mut a, mut ba, ma, ca) = machine(false);
++            let (mut b, mut bb, mb, cb) = machine(true);
++            ba.irq = irq;
++            bb.irq = irq;
++            for count in [4, 10, 17] {
++                let cap = count * 27 + 5;
++                let (ka, _, stop) = unsafe { run(ca, &mut a, &mut ba, &ma, 0, cap, false) };
++                assert_eq!(stop, irq);
++                assert_eq!(ka, if irq { 23 } else { count * 27 });
++                for _ in 0..if irq { 1 } else { count } {
++                    let (kb, _, _) = unsafe { run(cb, &mut b, &mut bb, &mb, 0, 27, false) };
++                    assert_eq!(kb, if irq { 23 } else { 27 });
++                }
++                assert_eq!((a.pc, a.regs, a.flags), (b.pc, b.regs, b.flags));
++                assert!(ba.data == bb.data);
++                if irq { break; }
++            }
++            assert_eq!(a.jit.as_ref().unwrap().dsp.filtered, if irq { 0 } else { 28 });
++        }
++        if std::env::var_os("RF_FM1_FILTER_BENCH").is_some() {
++            for scalar in [true, false, false, true] {
++                let (mut cpu, mut bus, mem, code) = machine(scalar);
++                let regs = cpu.regs;
++                let start = std::time::Instant::now();
++                for _ in 0..50_000 {
++                    cpu.regs = regs;
++                    cpu.pc = pc;
++                    let (k, _, _) = unsafe { run(code, &mut cpu, &mut bus, &mem, 0, 31 * 27, false) };
++                    assert_eq!(k, 31 * 27);
++                    std::hint::black_box(&bus.data);
++                }
++                eprintln!("scalar={scalar} ns/frame={:.2}", start.elapsed().as_nanos() as f64 / 1_550_000.);
++            }
++        }
++    }
++
++    #[cfg(target_arch = "aarch64")]
++    #[test]
++    fn dsp_accumulator_sign_order_and_aliases() {
++        use Fast::*;
++        let mul = A4 { d: 0, s: 1, op: Op::Mul, rk: 0, rv: 2 };
++        let mut bus = Memory::new();
++        let mem = bus.jit_mem().unwrap();
++        let mut jit = Jit::new(false).unwrap();
++        let (x, y) = (0x7fff_ffa5u32, 0x8765_4321u32);
++        let product = x.wrapping_mul(y);
++        for (id, (acc, expected, fuse)) in [
++            (Alu3 { d: 0, a: 1, b: 0, op: Op::Add }, x.wrapping_add(product), true),
++            (Alu3 { d: 0, a: 2, b: 0, op: Op::Sub }, y.wrapping_sub(product), true),
++            (Alu2 { d: 0, b: 2, op: Op::RSub }, y.wrapping_sub(product), true),
++            (Alu2 { d: 0, b: 2, op: Op::Sub }, product.wrapping_sub(y), false),
++            (Alu2 { d: 0, b: 0, op: Op::Add }, product.wrapping_mul(2), false),
++        ].into_iter().enumerate() {
++            assert_eq!(mac_operands(mul, acc).is_some(), fuse);
++            let mut cpu = Cpu::new(0);
++            cpu.regs[1] = x;
++            cpu.regs[2] = y;
++            let code = hot(&mut jit, id, 0, &[op(mul), op(acc)], &mem);
++            assert_eq!(unsafe { run(code, &mut cpu, &mut bus, &mem, 0, 2, false) }.0, 2);
++            assert_eq!(&cpu.regs[..3], &[expected, x, y]);
+         }
+     }
+
+--- a/fm1-core/src/jit/dsp.rs
++++ b/fm1-core/src/jit/dsp.rs
+@@ -6,21 +6,36 @@
+ const LANES: usize = 32;
+ const MIX: u32 = 14;
+ const WAVE: u32 = 19;
++// 26 decoded operations, including one dual-issue pair.
++const FILTER: u32 = 27;
+
+ #[derive(Clone, Copy)]
+ enum Kernel {
+     Mix,
+     Wave,
++    Filter,
+ }
+
+ #[rustfmt::skip]
+-fn identify(ops: &[crate::BOp], pc: u32) -> Option<Kernel> {
++fn identify(ops: &[crate::BOp], swaps: &[(Fast, Fast, u8)], pc: u32) -> Option<Kernel> {
+     use Fast::*;
+-    if !matches!(ops.len(), 14 | 19) || ops.iter().any(|o| o.careful || o.pair_head != o.glue) {
++    if !matches!(ops.len(), 14 | 19 | 26) {
+         return None;
+     }
+-    // The JIT executes glued register-only heads in order. Other pairs
+-    // and any block requiring live arithmetic flags take the ordinary path.
++    for (i, o) in ops.iter().enumerate() {
++        if ops.len() == 26 && i == 21 {
++            let Swap { idx } = o.fast else { return None };
++            if !o.careful || !o.pair_head || o.glue || !matches!(swaps.get(idx as usize),
++                Some((A4 { d: 2, s: 1, op: Op::And, rk: 0, rv: 11 },
++                      StPost { s: 2, b: 0, w: 4, inc: 4 }, _))) {
++                return None;
++            }
++        } else if o.careful || o.pair_head != o.glue {
++            return None;
++        }
++    }
++    // The one swapped filter pair was checked above. Other pair heads
++    // must execute in order and have no live arithmetic flags.
+     let mut it = ops.iter().map(|o| o.fast);
+     macro_rules! sequence {
+         ($($pat:pat),+) => { true $(&& matches!(it.next(), Some($pat)))+ };
+@@ -63,14 +78,42 @@
+                 Alu2 { d: 3, b: 6, op: Op::Add },
+                 AddRI { d: 11, s: 11, v: 4 }
+             ) => Some(Kernel::Wave),
++        DecBr { r: 10, cond: Cond::Ne, v: 0, target } if target == pc && ops.len() == 26 &&
++            sequence!(
++                LdPost { d: 7, b: 5, w: 2, signed: true, inc: 2 },
++                LdPost { d: 14, b: 6, w: 2, signed: true, inc: 2 },
++                A4 { d: 1, s: 14, op: Op::Sub, rk: 0, rv: 7 },
++                BitExt { d: 4, s: 3, p: 5, l: 8, signed: false },
++                Alu2 { d: 1, b: 4, op: Op::Mul },
++                SarI { d: 4, s: 1, n: 31 },
++                Ext { d: 4, s: 4, part: 0, signed: false },
++                Alu2 { d: 1, b: 4, op: Op::Add },
++                SarI { d: 1, s: 1, n: 8 },
++                A4 { d: 4, s: 7, op: Op::Sub, rk: 0, rv: 12 },
++                Alu2 { d: 1, b: 4, op: Op::Add },
++                Alu2 { d: 1, b: 8, op: Op::Mul },
++                Alu2 { d: 1, b: 2, op: Op::Add },
++                SarI { d: 2, s: 1, n: 15 },
++                Alu2 { d: 12, b: 2, op: Op::Add },
++                A4 { d: 2, s: 12, op: Op::Sub, rk: 0, rv: 13 },
++                Alu2 { d: 2, b: 15, op: Op::Mul },
++                A4 { d: 4, s: 2, op: Op::Add, rk: 0, rv: 9 },
++                SarI { d: 2, s: 4, n: 15 },
++                Alu2 { d: 13, b: 2, op: Op::Add },
++                A4 { d: 2, s: 12, op: Op::Sub, rk: 0, rv: 13 },
++                Swap { .. },
++                A4 { d: 9, s: 4, op: Op::And, rk: 0, rv: 11 },
++                LdWSp { d: 1, off: 88 },
++                Alu2 { d: 3, b: 1, op: Op::Add }
++            ) => Some(Kernel::Filter),
+         _ => None,
+     }
+ }
+
+ // Called only after the prefix budget, RAM guard and probe dispatch.
+ // No cached register is dirty at this point.
+-pub(super) fn emit(g: &mut Gen, ops: &[crate::BOp], pc: u32) {
+-    let Some(kernel) = identify(ops, pc) else {
++pub(super) fn emit(g: &mut Gen, ops: &[crate::BOp], swaps: &[(Fast, Fast, u8)], pc: u32) {
++    let Some(kernel) = identify(ops, swaps, pc) else {
+         return;
+     };
+     if !g.mem.watched || g.mem.ram_len < 4096 || g.mem.ram_base.checked_add(g.mem.ram_len).is_none()
+@@ -78,16 +121,22 @@
+         return;
+     }
+     let (counter, function) = match kernel {
+-        Kernel::Mix => (1, run::<true> as *const () as u64),
+-        Kernel::Wave => (2, run::<false> as *const () as u64),
++        Kernel::Mix => (1, run::<MIX> as *const () as u64),
++        Kernel::Filter => (10, run::<FILTER> as *const () as u64),
++        Kernel::Wave => (2, run::<WAVE> as *const () as u64),
+     };
+     let normal = g.a.label();
++    if matches!(kernel, Kernel::Filter) {
++        // The swapped pair polls interrupts. Run an ordinary iteration
++        // until h_pair has established that no IRQ or break is pending.
++        g.a.ldr_x(9, CTX, OFF_BRK);
++        g.a.cbnz_x(9, normal);
++    }
+     let end = pc + ops.iter().map(|o| o.len as u32).sum::<u32>();
+     if g.stops {
+         // Never bypass a probe inside the loop, including its first PC.
+-        g.a.ldr(0, CPU, off_stop_pc());
+         g.a.mov32(1, pc);
+-        g.a.sub(0, 0, 1);
++        g.a.sub(0, KEEP2, 1);
+         g.a.cmp_imm(0, end - pc);
+         g.a.b_cond(AC::Lo, normal);
+     }
+@@ -143,6 +192,58 @@
+     x + nx <= y || y + ny <= x
+ }
+
++// Truncate signed interpolation toward zero, then apply two feedback
++// stages with modulo-2^32 products and arithmetic shifts. Both residuals
++// feed the next sample. The pair stores the difference before masking r2.
++fn filter(cpu: &mut Cpu, m: &mut Memory, n: usize) -> Option<()> {
++    let r = &mut cpu.regs;
++    if (r[5] | r[6] | m.base) & 1 != 0 {
++        return None;
++    }
++    let x = m.offset(r[5], 2 * n)?;
++    let y = m.offset(r[6], 2 * n)?;
++    let step = m.offset(cpu.sp.wrapping_add(88), 4)?;
++    let out = m.output(r[0], n)?;
++    for (pos, len) in [(x, 2 * n), (y, 2 * n), (step, 4)] {
++        if !disjoint(out, 4 * n, pos, len) {
++            return None;
++        }
++    }
++    let sample = |data: &[u8], p: usize| i16::from_le_bytes([data[p], data[p + 1]]) as i32;
++    let inc = m.word(step);
++    let (mut a, mut b) = (r[12], r[13]);
++    let (mut e, mut f) = (r[2], r[9]);
++    let mut phase = r[3];
++    for i in 0..n {
++        let left = sample(m.data, x + 2 * i);
++        let right = sample(m.data, y + 2 * i);
++        let frac = ((phase >> 5) & 255) as i32;
++        let input = (left + (right - left) * frac / 256) as u32;
++        let u = input.wrapping_sub(a).wrapping_mul(r[8]).wrapping_add(e);
++        a = a.wrapping_add(((u as i32) >> 15) as u32);
++        let v = a.wrapping_sub(b).wrapping_mul(r[15]).wrapping_add(f);
++        b = b.wrapping_add(((v as i32) >> 15) as u32);
++        m.put(out + 4 * i, a.wrapping_sub(b));
++        e = u & r[11];
++        f = v & r[11];
++        phase = phase.wrapping_add(inc);
++        r[4] = v;
++        r[7] = left as u32;
++        r[14] = right as u32;
++    }
++    r[0] += 4 * n as u32;
++    r[1] = inc;
++    r[2] = e;
++    r[3] = phase;
++    r[5] += 2 * n as u32;
++    r[6] += 2 * n as u32;
++    r[9] = f;
++    r[10] -= n as u32;
++    r[12] = a;
++    r[13] = b;
++    Some(())
++}
++
+ fn wave(cpu: &mut Cpu, m: &mut Memory, n: usize) -> Option<()> {
+     let r = &mut cpu.regs;
+     if r[10] != 4094 || r[14] != 1023 || (r[0] | r[15] | m.base) & 1 != 0 {
+@@ -274,14 +375,17 @@
+     used: u64,
+     mixed: u64,
+     waves: u64,
++    pub(super) filtered: u64,
+ }
+
+ impl Drop for State {
+     fn drop(&mut self) {
+-        if (self.waves != 0 || self.mixed != 0) && std::env::var_os("RF_FM1_JIT_STATS").is_some() {
++        if (self.waves != 0 || self.mixed != 0 || self.filtered != 0)
++            && std::env::var_os("RF_FM1_JIT_STATS").is_some()
++        {
+             eprintln!(
+-                "RF-FM1 DSP parked={} wave={} stereo={} queued_frames={} reused_frames={}",
+-                self.parked, self.waves, self.mixed, self.queued, self.used
++                "RF-FM1 DSP parked={} wave={} stereo={} queued_frames={} reused_frames={} filtered={}",
++                self.parked, self.waves, self.mixed, self.queued, self.used, self.filtered
+             );
+         }
+     }
+@@ -396,7 +500,7 @@
+     Some(())
+ }
+
+-unsafe extern "C" fn run<const STEREO: bool>(
++unsafe extern "C" fn run<const COST: u32>(
+     cpu: *mut Cpu,
+     ram: *mut u8,
+     flags: *const u8,
+@@ -407,7 +511,7 @@
+     // SAFETY: same exclusive CPU and RAM view as jit::run. Only emitted
+     // for a watched, nonempty RAM window. No pointer escapes this call.
+     let cpu = unsafe { &mut *cpu };
+-    let cost = if STEREO { MIX } else { WAVE };
++    let cost = COST;
+     let mut available = room / cost;
+     if cpu.stop_pc != 0 {
+         if cpu.stop_io != 0 {
+@@ -415,7 +519,11 @@
+         }
+         available = available.min(room.saturating_sub(crate::STRETCH_ROOM).div_ceil(cost));
+     }
+-    let counter = cpu.regs[if STEREO { 1 } else { 2 }];
++    let counter = cpu.regs[match COST {
++        MIX => 1,
++        FILTER => 10,
++        _ => 2,
++    }];
+     let n = available.min(counter).min(LANES as u32);
+     if n < 2 || cpu.jit.is_none() {
+         return 0;
+@@ -425,7 +533,9 @@
+         data: unsafe { std::slice::from_raw_parts_mut(ram, len as usize) },
+         watched: unsafe { std::slice::from_raw_parts(flags, len as usize / 4) },
+     };
+-    let ok = if STEREO {
++    let ok = if COST == FILTER {
++        filter(cpu, &mut m, n as usize)
++    } else if COST == MIX {
+         stereo(cpu, &mut m, n as usize)
+     } else {
+         wave(cpu, &mut m, n as usize)
+@@ -433,7 +543,9 @@
+     if ok.is_none() {
+         return 0;
+     }
+-    if !STEREO {
++    if COST == FILTER {
++        cpu.jit.as_mut().unwrap().dsp.filtered += n as u64;
++    } else if COST == WAVE {
+         cpu.jit.as_mut().unwrap().dsp.waves += n as u64;
+     }
+     cost * n
+@@ -442,6 +554,36 @@
+ #[cfg(test)]
+ mod tests {
+     use super::*;
++
++    #[test]
++    fn filter_checks_all_addresses_before_changing_state() {
++        let mut data = vec![0xaa; 256];
++        let mut watched = vec![0; 64];
++        watched[35] = 1;
++        let mut m = Memory {
++            data: &mut data,
++            watched: &watched,
++            base: 0,
++        };
++        let mut cpu = Cpu::default();
++        cpu.regs[10] = 4;
++        for (out, x, y) in [
++            (128, 0, 8),
++            (8, 0, 16),
++            (80, 0, 8),
++            (96, 1, 8),
++            (96, 0, 250),
++            (244, 0, 8),
++        ] {
++            cpu.regs[0] = out;
++            cpu.regs[5] = x;
++            cpu.regs[6] = y;
++            let before = cpu.regs;
++            assert_eq!(filter(&mut cpu, &mut m, 4), None);
++            assert_eq!(cpu.regs, before);
++            assert!(m.data.iter().all(|&b| b == 0xaa));
++        }
++    }
+
+     #[test]
+     fn parallel_mix_handles_signed_products_and_wraparound() {

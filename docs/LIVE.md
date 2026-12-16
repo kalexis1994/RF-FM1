@@ -2,9 +2,10 @@
 
 ## Raspberry Pi 4 Model B
 
-See [0.3.10 concurrent CPU measurements](PI4-DUAL.md) for the current
+See [0.3.11 DSP arithmetic measurements](PI4-MATH.md) for the current
 CoralFlower results and [0.3.6 firmware profiles](PI4-CORAL.md) for the
-nine tuned defaults. See also [0.3.9 parallel DSP measurements](PI4-PARALLEL.md),
+nine tuned defaults. See also [0.3.10 concurrent CPU measurements](PI4-DUAL.md),
+[0.3.9 parallel DSP measurements](PI4-PARALLEL.md),
 [0.3.8 DSP and worker measurements](PI4-DSP.md),
 [0.3.7 CPU synchronization results](PI4-SYNC.md),
 [0.3.5](PI4-JIT.md), [0.3.4](PI4-PROFILES.md) and [0.3.3](PI4-FIRMWARE.md).
@@ -34,7 +35,7 @@ rustup target add aarch64-unknown-linux-gnu
 ~~~
 
 If several RackForge builds are present, pass `-Store` to select the
-matching packager. The 0.3.10 measurements used
+matching packager. The 0.3.11 measurements used
 `../rackforge/target/rf-fm1-ui/release/rackforge-store.exe`.
 
 The script applies the ARM64 JIT, DSP and CPU scheduling patches to local
@@ -103,7 +104,10 @@ host block. The render worker owns the machine and tracks the source phase.
 In the Pi build each queue entry contains two stereo source frames and the
 phase. The callback interpolates the output sample while the producer
 can emulate the next batch. Other builds queue the interpolated samples.
-The optional stereo mix helpers operate on private copies of guest data.
+On ARM64, the JIT recognizes a fixed-point interpolation and feedback
+loop. It processes complete iterations in order after checking the
+memory ranges, interrupt state and remaining cycle budget. The optional
+stereo mix helpers operate on private copies of guest data.
 During eligible queue waits, a CPU0 worker can execute future slices while
 the renderer runs CPU1. Shared reads are validated before each commit.
 The automatic policy stops speculative work when reuse is low. For
