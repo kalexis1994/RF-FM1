@@ -7,6 +7,10 @@ publish.workspace = true
 [lib]
 crate-type = ["cdylib","rlib"]
 
+[features]
+# Enabled only alongside the matching fm1-core override by build-pi4.ps1.
+pi4-jit = []
+
 [dependencies]
 rf-fm1-engine.workspace = true
 rackforge-plugin-api = { path = "../../rackforge/crates/rackforge-plugin-api" }

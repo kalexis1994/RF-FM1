@@ -8,7 +8,7 @@ use std::{ffi::c_void, fs::File, io::Read, slice, sync::Arc};
 use stream::{Stream, Warmup};
 
 const DESCRIPTION: &[u8] =
-    br#"{"schema_version":1,"id":"org.rackforge.rffm1","version":"0.3.4","state_version":1}"#;
+    br#"{"schema_version":1,"id":"org.rackforge.rffm1","version":"0.3.5","state_version":1}"#;
 include!(concat!(env!("OUT_DIR"), "/defaults.rs"));
 const SCHEMA: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/parameters.json"));
 const CATALOG:&[u8]=br#"{"schema_version":1,"banks":[{"id":"factory","name":"Firmware","order":0}],"presets":[{"id":"felucca","name":"Felucca 1.8.5","bank":"factory","category":"Groovebox","order":0,"tags":[]}]}"#;
@@ -101,7 +101,38 @@ pub unsafe extern "C" fn rackforge_plugin_validate_resource_v1(
 }
 
 // Only exercise known builds. The 32-bit ID is for display, never for matching.
+fn pi4_profile(sha: &str) -> (Warmup, u8, u32) {
+    match sha {
+        // Felucca
+        FIRMWARE_SHA => (Warmup::ChordAndNote, 12, 42),
+        // FMini-1
+        "625f315af1dcc78ee4251c1626a31b967667c4f396f1bcca454c570930979cf4" => {
+            (Warmup::ChordAndNote, 16, 53)
+        }
+        // X0X
+        "bf42d520804739ce298ebbfdb13176731851b85f95c4c451ce646bc31f91d07b" => {
+            (Warmup::Drums, 14, 55)
+        }
+        // SLOOP
+        "b0446effb840740a3aa5c386ce004e79334e4f833d48d82a9eb5edbfde92ae67" => {
+            (Warmup::ChordAndNote, 22, 40)
+        }
+        // JIANT FM
+        "3279e2b3782a4b7176ebd0dc676bfb774b5fcedb3b2f90b0b756318e31bf472e" => {
+            (Warmup::ChordAndNote, 32, 40)
+        }
+        // Skiff
+        "a1823a4dc42b130fb7b29272fc093610a21dca7dead790c1bfa387c8852a1d8e" => {
+            (Warmup::ChordAndNote, 22, 52)
+        }
+        _ => (Warmup::None, DEFAULT_LEAD, DEFAULT_MHZ),
+    }
+}
+
 fn profile(sha: &str, pi: bool) -> (Warmup, u8, u32) {
+    if pi && cfg!(feature = "pi4-jit") {
+        return pi4_profile(sha);
+    }
     match sha {
         FIRMWARE_SHA if pi => (Warmup::ChordAndNote, 18, 42),
         FIRMWARE_SHA => (Warmup::Chord, DEFAULT_LEAD, DEFAULT_MHZ),
@@ -452,22 +483,39 @@ mod tests {
         for entry in catalog["firmwares"].as_array().unwrap() {
             let sha = entry["sha256"].as_str().unwrap();
             let expected = match entry["name"].as_str().unwrap() {
-                "Felucca" => (Warmup::ChordAndNote, 18, 42),
-                "FMini-1" => (Warmup::ChordAndNote, 40, 53),
-                "X0X" => (Warmup::Drums, 20, 55),
+                "Felucca" => (Warmup::ChordAndNote, 12, 42),
+                "FMini-1" => (Warmup::ChordAndNote, 16, 53),
+                "X0X" => (Warmup::Drums, 14, 55),
+                "SLOOP" => (Warmup::ChordAndNote, 22, 40),
+                "JIANT FM" => (Warmup::ChordAndNote, 32, 40),
+                "Skiff" => (Warmup::ChordAndNote, 22, 52),
                 _ => fallback,
             };
             if expected != fallback {
                 matched += 1;
             }
-            assert_eq!(profile(sha, true), expected);
+            assert_eq!(pi4_profile(sha), expected);
+            let upstream = match entry["name"].as_str().unwrap() {
+                "Felucca" => (Warmup::ChordAndNote, 18, 42),
+                "FMini-1" => (Warmup::ChordAndNote, 40, 53),
+                "X0X" => (Warmup::Drums, 20, 55),
+                _ => fallback,
+            };
+            assert_eq!(
+                profile(sha, true),
+                if cfg!(feature = "pi4-jit") {
+                    expected
+                } else {
+                    upstream
+                }
+            );
             if sha != FIRMWARE_SHA {
                 assert_eq!(profile(sha, false), fallback);
             }
             let same_display_id = format!("{}{}", &sha[..8], "0".repeat(56));
-            assert_eq!(profile(&same_display_id, true), fallback);
+            assert_eq!(pi4_profile(&same_display_id), fallback);
         }
-        assert_eq!(matched, 3);
+        assert_eq!(matched, 6);
     }
 
     #[test]

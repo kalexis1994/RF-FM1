@@ -2,14 +2,15 @@
 
 ## Raspberry Pi 4 Model B
 
-See the [0.3.4 Pi measurements](PI4-PROFILES.md) and the
-[0.3.3 baseline](PI4-FIRMWARE.md) for tests with the live panel.
+Use [0.3.5 ARM64 JIT measurements](PI4-JIT.md) for the current profiles.
+Earlier measurements are available for [0.3.4](PI4-PROFILES.md) and
+[0.3.3](PI4-FIRMWARE.md).
 
-New Linux AArch64 instances choose the initial queue and virtual clock by
-firmware SHA-256. Felucca 1.8.5 uses 18 ms at 42 MHz, FMini-1 2.6.0 uses
-40 ms at 53 MHz and X0X 1.3.1 uses 20 ms at 55 MHz. Other images retain
-the 20 ms / 45 MHz fallback. Explicit controls or restored state take
-precedence. Clock resolution is 1 MHz within the original 40–240 MHz range.
+The Pi build script enables the Cortex-A72 JIT changes and tuned defaults.
+A fresh instance selects its profile by the full firmware SHA-256.
+Other images retain the 20 ms / 45 MHz fallback. Explicit controls or
+restored state take precedence. Clock resolution is 1 MHz within the
+original 40–240 MHz range.
 
 The Pi build uses the AArch64 JIT and a Cortex-A72 Rust target. The virtual
 CPU clock is a speed and fidelity trade-off inside the emulator. It has no
@@ -20,7 +21,7 @@ its own DMA deadlines even when the host queue has plenty of data.
 
 ### Build from Windows
 
-Use PowerShell 7, Rust with the repository toolchain, Python 3 via py,
+Use PowerShell 7, Git, Rust with the repository toolchain, Python 3 via py,
 and rackforge-store from the adjacent RackForge checkout. The cross build
 downloads Zig 0.14.1 into target/zig-tools on first use.
 
@@ -28,6 +29,15 @@ downloads Zig 0.14.1 into target/zig-tools on first use.
 rustup target add aarch64-unknown-linux-gnu
 ./tools/build-pi4.ps1
 ~~~
+
+If several RackForge builds are present, pass `-Store` to select the
+matching packager. The 0.3.5 measurements used
+`../rackforge/target/rf-fm1-ui/release/rackforge-store.exe`.
+
+The script applies the local ARM64 patch under the ignored target directory.
+Use the optional switch `-UpstreamJit` to rebuild with the original JIT
+and 0.3.4 defaults. A plain Cargo build also uses the original core.
+Both choices target the same output path.
 
 The script replaces `dist/RF-FM1-linux-aarch64.rfplugin` and leaves
 rf-fm1-lab in `target/aarch64-unknown-linux-gnu/release`. It does not
@@ -73,11 +83,12 @@ py -3 tools/latency.py --block 480 --notes 6 --stress 15
 ## Measuring
 
 Wait for Ready. The producer discards 4.3 seconds of guest audio, or 5.8
-seconds for the two Pi synth profiles. Felucca receives a chord and pitch
-bend. On the Pi, Felucca and FMini-1 also exercise a solo note and allow
-effects tails to decay. X0X on the Pi enables one step, starts and stops
-transport and clears the step. Unknown images receive no synthetic input. Changing the clock restarts the firmware. Save or release
-notes before changing it. All MIDI channels map to part one.
+seconds for the five tuned Pi synth profiles. Felucca receives a chord
+and pitch bend. On the Pi, Felucca, FMini-1, SLOOP, JIANT FM and Skiff
+also exercise a solo note and allow effects tails to decay. X0X on the Pi
+enables one step, starts and stops transport and clears the step. Unknown
+images receive no synthetic input. Changing the clock restarts the firmware.
+Save or release notes before changing it. All MIDI channels map to part one.
 
 The audio callback copies stereo frames from a bounded queue. It wakes
 the producer once per block. The producer schedules incoming MIDI at the

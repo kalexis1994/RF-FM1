@@ -1,5 +1,5 @@
 # Build a standalone Linux/aarch64 archive without installing it on either host.
-param([string]$Store)
+param([string]$Store, [switch]$UpstreamJit)
 $ErrorActionPreference = 'Stop'
 $root = Split-Path -Parent $PSScriptRoot
 $hostRoot = Join-Path (Split-Path -Parent $root) 'rackforge'
@@ -18,7 +18,13 @@ try {
     }
     $env:CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER = "$root/tools/zig-pi4.cmd"
     $env:CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_RUSTFLAGS = '-C target-cpu=cortex-a72'
-    cargo build --locked --release --target aarch64-unknown-linux-gnu -p rf-fm1-plugin -p rf-fm1-lab -j 4
+    $jitArgs = @()
+    if (!$UpstreamJit) {
+        $core = py -3 "$PSScriptRoot/prepare-pi-jit.py"
+        if ($LASTEXITCODE -or !$core) { throw 'Could not prepare ARM64 JIT' }
+        $jitArgs = @('--config', ('paths=["' + $core + '"]'), '--features', 'rf-fm1-plugin/pi4-jit')
+    }
+    cargo build @jitArgs --locked --release --target aarch64-unknown-linux-gnu -p rf-fm1-plugin -p rf-fm1-lab -j 4
     if ($LASTEXITCODE) { throw 'RF-FM1 cross build failed' }
 
     & "$PSScriptRoot/pack.ps1" -Store $Store -Pi4

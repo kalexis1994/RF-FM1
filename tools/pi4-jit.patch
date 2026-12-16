@@ -1,0 +1,527 @@
+--- a/src/jit.rs
++++ b/src/jit.rs
+@@ -901,6 +901,12 @@
+     }
+     /// w = guest register r (see `RegCache`)
+     fn ld_reg(&mut self, w: Reg, r: u8) {
++        let src = self.read_reg(r);
++        self.a.mov(w, src);
++    }
++    /// Use a cached host operand directly. Resolve sources before the
++    /// destination: the LRU pool holds more than this op's live operands.
++    fn read_reg(&mut self, r: u8) -> Reg {
+         let r = r & 15;
+         let i = match self.slot(r) {
+             Some(i) => i,
+@@ -910,18 +916,52 @@
+                 i
+             }
+         };
+-        self.a.mov(w, POOL[i]);
++        POOL[i]
+     }
+     /// guest register r = w (see `RegCache`)
+     fn st_reg(&mut self, w: Reg, r: u8) {
++        let dst = self.write_reg(r);
++        self.a.mov(dst, w);
++    }
++    fn write_reg(&mut self, r: u8) -> Reg {
+         let r = r & 15;
+         let i = match self.slot(r) {
+             Some(i) => i,
+             None => self.take_slot(r),
+         };
+-        self.a.mov(POOL[i], w);
+         self.rc.dirty[i] = true;
+-    }
++        POOL[i]
++    }
++
++    fn cmp_imm(&mut self, lhs: Reg, v: u32) {
++        if v < 4096 {
++            self.a.cmp_imm(lhs, v);
++        } else {
++            self.a.mov32(1, v);
++            self.a.cmp(lhs, 1);
++        }
++    }
++
++    fn binary(&mut self, op: Op, d: u8, lhs: Reg, rhs: Reg) {
++        let dst = self.write_reg(d);
++        match op {
++            Op::Add => self.a.add(dst, lhs, rhs),
++            Op::Sub => self.a.sub(dst, lhs, rhs),
++            Op::RSub => self.a.sub(dst, rhs, lhs),
++            Op::And => self.a.and(dst, lhs, rhs),
++            Op::AndNot => self.a.bic(dst, lhs, rhs),
++            Op::Or => self.a.orr(dst, lhs, rhs),
++            Op::Xor => self.a.eor(dst, lhs, rhs),
++            Op::Mul => self.a.mul(dst, lhs, rhs),
++            Op::Shl | Op::Shr | Op::Sar => {
++                self.a.mov(0, lhs);
++                if rhs != 1 { self.a.mov(1, rhs); }
++                self.alu(op);
++                self.a.mov(dst, 0);
++            }
++        }
++    }
++
+     /// The pool register holding r, if one does (counted as a use).
+     fn slot(&mut self, r: u8) -> Option<usize> {
+         let i = self.rc.guest.iter().position(|&g| g == Some(r))?;
+@@ -1038,7 +1078,7 @@
+     }
+     /// Continue at a fixed pc: straight into its compiled body when the slot holds one,
+     /// else back to Rust, which fills the slot once that block is compiled.
+-    /// (AArch64: the "slot" is the branch itself, `b` to the exit code right after it until
++    /// (AArch64: the "slot" is the branch itself, `b` to the cold exit until
+     /// `link` patches it into `b body`: one direct branch instead of a slot load and a branch
+     /// through a register, on every block's way out)
+     fn chain(&mut self, pc: u32, count: u32) {
+@@ -1047,6 +1087,7 @@
+         self.a.add_imm(DONE, DONE, count);
+         self.a.bind(site);
+         self.a.b(back);
++        self.a.cold(true);
+         self.a.bind(back);
+         self.a.mov32(9, pc);
+         self.a.str(9, CPU, off_pc());
+@@ -1054,6 +1095,7 @@
+         self.a.str_x(10, CTX, OFF_SLOT);
+         self.a.mov(0, DONE);
+         self.a.b(self.exit);
++        self.a.cold(false);
+     }
+     /// Continue at pc = w(reg), a computed target: straight into its compiled body when the
+     /// table holds one for that pc, else back to Rust.
+@@ -1096,14 +1138,14 @@
+         let mem = *self.mem;
+         for (base_reg, gbase, len, miss) in [(RAM, mem.ram_base, mem.ram_len, xip), (XIP, mem.xip_base, mem.xip_len, slow)] {
+             if base_reg == XIP {
++                self.a.cold(true);
+                 self.a.bind(xip);
+             }
+             // off = addr - base; the word holding it must lie inside (as the Soc's fast paths)
+             self.a.mov32(2, gbase);
+             self.a.sub(3, 0, 2);
+             if w == 2 {
+-                self.a.mov32(2, !1u32);
+-                self.a.and(3, 3, 2); // a halfword is the one at addr & !1 (Soc read16)
++                self.a.and_mask(3, 3, 31, 1); // a halfword is the one at addr & !1 (Soc read16)
+             }
+             // (a window shorter than the access holds none of it: every offset is at or above
+             // the 0 the length less the width then gives. `>` there let offset 0 in, to read
+@@ -1118,7 +1160,7 @@
+                 (1, false) => self.a.ldrb_u(0, base_reg, 3),
+                 _ => self.a.ldrsb_u(0, base_reg, 3),
+             }
+-            self.a.b(done);
++            if base_reg == XIP { self.a.b(done); }
+         }
+         self.a.bind(slow);
+         self.a.mov(1, 0);
+@@ -1131,6 +1173,8 @@
+             (1, true) => self.a.sbfx(0, 0, 0, 8),
+             _ => {}
+         }
++        self.a.b(done);
++        self.a.cold(false);
+         self.a.bind(done);
+     }
+
+@@ -1139,7 +1183,8 @@
+         let (slow, done) = (self.a.label(), self.a.label());
+         let mem = *self.mem;
+         if w == 2 {
+-            self.a.tbnz(0, 0, slow); // an odd halfword goes the Soc's merging way
++            self.a.tst_mask(0, 1, 0);
++            self.a.b_cond(AC::Ne, slow); // an odd halfword goes the Soc's merging way
+         }
+         self.a.mov32(2, mem.ram_base);
+         self.a.sub(3, 0, 2);
+@@ -1157,7 +1202,7 @@
+             2 => self.a.strh_u(1, RAM, 3),
+             _ => self.a.strb_u(1, RAM, 3),
+         }
+-        self.a.b(done);
++        self.a.cold(true);
+         self.a.bind(slow);
+         self.a.mov(2, 1);
+         self.a.mov(1, 0);
+@@ -1165,28 +1210,34 @@
+         self.a.add_imm(3, DONE, idx);
+         self.a.mov32(4, w as u32);
+         self.call(self.h_write);
++        self.a.b(done);
++        self.a.cold(false);
+         self.a.bind(done);
+     }
+
+     /// After an instruction that may have called the bus: leave if the next tick is due (or
+     /// code was written), `rest` instructions before the block's end (`Cpu::stop_rest`).
+     fn check_brk_hold(&mut self, next_pc: u32, count: u32, rest: u32) {
+-        let go = self.a.label();
++        let leave = self.a.label();
+         self.a.ldr(9, CTX, OFF_BRK);
+-        self.a.cbz(9, go);
++        self.a.cbnz(9, leave);
++        self.a.cold(true);
++        self.a.bind(leave);
+         self.a.mov32(9, 1);
+         self.a.str(9, CPU, off_hold());
+         self.rest(rest);
+         self.exit_imm(next_pc, count);
+-        self.a.bind(go);
++        self.a.cold(false);
+     }
+     fn check_brk(&mut self, next_pc: u32, count: u32, rest: u32) {
+-        let go = self.a.label();
++        let leave = self.a.label();
+         self.a.ldr(9, CTX, OFF_BRK);
+-        self.a.cbz(9, go);
++        self.a.cbnz(9, leave);
++        self.a.cold(true);
++        self.a.bind(leave);
+         self.rest(rest);
+         self.exit_imm(next_pc, count);
+-        self.a.bind(go);
++        self.a.cold(false);
+     }
+     /// Leaving `rest` instructions before the block's end: a runner's stretch learns where the
+     /// block's call ends (`Cpu::stop_rest`).
+@@ -1301,51 +1352,47 @@
+     match fast {
+         Fast::Nop => {}
+         Fast::MovI { d, v } => {
+-            g.a.mov32(0, v);
+-            g.st_reg(0, d);
++            let dst = g.write_reg(d);
++            g.a.mov32(dst, v);
+         }
+         Fast::Mov { d, s } => {
+-            g.ld_reg(0, s);
+-            g.st_reg(0, d);
++            let src = g.read_reg(s);
++            if d != s { g.st_reg(src, d); }
+         }
+         Fast::AddRI { d, s, v } => {
+-            g.ld_reg(0, s);
+-            g.add_imm(0, 0, v);
+-            g.st_reg(0, d);
++            let src = g.read_reg(s);
++            let dst = g.write_reg(d);
++            g.add_imm(dst, src, v);
+         }
+         Fast::ShlI { d, s, n } => {
+-            g.ld_reg(0, s);
+-            g.a.lsl_imm(0, 0, n as u32 & 31);
+-            g.st_reg(0, d);
++            let src = g.read_reg(s);
++            let dst = g.write_reg(d);
++            g.a.lsl_imm(dst, src, n as u32 & 31);
+         }
+         Fast::SarI { d, s, n } => {
+-            g.ld_reg(0, s);
+-            g.a.asr_imm(0, 0, n as u32 & 31);
+-            g.st_reg(0, d);
++            let src = g.read_reg(s);
++            let dst = g.write_reg(d);
++            g.a.asr_imm(dst, src, n as u32 & 31);
+         }
+         Fast::Alu3 { d, a, b, op } => {
+-            g.ld_reg(0, a);
+-            g.ld_reg(1, b);
+-            g.alu(op);
+-            g.st_reg(0, d);
++            let lhs = g.read_reg(a);
++            let rhs = g.read_reg(b);
++            g.binary(op, d, lhs, rhs);
+         }
+         Fast::Alu3I { d, a, v, op } => {
+-            g.ld_reg(0, a);
++            let lhs = g.read_reg(a);
+             g.a.mov32(1, v);
+-            g.alu(op);
+-            g.st_reg(0, d);
++            g.binary(op, d, lhs, 1);
+         }
+         Fast::Alu2 { d, b, op } => {
+-            g.ld_reg(0, d);
+-            g.ld_reg(1, b);
+-            g.alu(op);
+-            g.st_reg(0, d);
++            let lhs = g.read_reg(d);
++            let rhs = g.read_reg(b);
++            g.binary(op, d, lhs, rhs);
+         }
+         Fast::Alu2I { d, v, op } => {
+-            g.ld_reg(0, d);
++            let lhs = g.read_reg(d);
+             g.a.mov32(1, v);
+-            g.alu(op);
+-            g.st_reg(0, d);
++            g.binary(op, d, lhs, 1);
+         }
+         Fast::A4 { d, s, op, rk, rv } => {
+             g.rhs(rk, rv);
+@@ -1376,9 +1423,8 @@
+         // ---- branches (always a block's last op)
+         Fast::BrI { a, v, cond, target } => {
+             let t = g.a.label();
+-            g.ld_reg(0, a);
+-            g.a.mov32(1, v);
+-            g.a.cmp(0, 1);
++            let lhs = g.read_reg(a);
++            g.cmp_imm(lhs, v);
+             g.a.b_cond(acond(cond), t);
+             g.chain(next_pc, count);
+             g.a.bind(t);
+@@ -1386,9 +1432,8 @@
+         }
+         Fast::BrIEq { a, v, target } | Fast::BrINe { a, v, target } => {
+             let t = g.a.label();
+-            g.ld_reg(0, a);
+-            g.a.mov32(1, v);
+-            g.a.cmp(0, 1);
++            let lhs = g.read_reg(a);
++            g.cmp_imm(lhs, v);
+             g.a.b_cond(if matches!(fast, Fast::BrIEq { .. }) { AC::Eq } else { AC::Ne }, t);
+             g.chain(next_pc, count);
+             g.a.bind(t);
+@@ -1396,9 +1441,9 @@
+         }
+         Fast::BrR { a, b, cond, target } => {
+             let t = g.a.label();
+-            g.ld_reg(0, a);
+-            g.ld_reg(1, b);
+-            g.cmp(cond.is_float(), 0, 1);
++            let lhs = g.read_reg(a);
++            let rhs = g.read_reg(b);
++            g.cmp(cond.is_float(), lhs, rhs);
+             g.a.b_cond(acond(cond), t);
+             g.chain(next_pc, count);
+             g.a.bind(t);
+@@ -1503,8 +1548,8 @@
+             bus_used = true;
+         }
+         Fast::LdW { d, b, off } => {
+-            g.ld_reg(0, b);
+-            g.add_imm(0, 0, off);
++            let base = g.read_reg(b);
++            g.add_imm(0, base, off);
+             g.load(4, false, idx);
+             g.st_reg(0, d);
+             bus_used = true;
+@@ -1517,8 +1562,8 @@
+             bus_used = true;
+         }
+         Fast::LdBu { d, b, off } => {
+-            g.ld_reg(0, b);
+-            g.add_imm(0, 0, off);
++            let base = g.read_reg(b);
++            g.add_imm(0, base, off);
+             g.load(1, false, idx);
+             g.st_reg(0, d);
+             bus_used = true;
+@@ -1534,8 +1579,8 @@
+             bus_used = true;
+         }
+         Fast::StW { s, b, off } => {
+-            g.ld_reg(0, b);
+-            g.add_imm(0, 0, off);
++            let base = g.read_reg(b);
++            g.add_imm(0, base, off);
+             g.ld_reg(1, s);
+             g.store(4, idx);
+             bus_used = true;
+@@ -1548,17 +1593,17 @@
+             bus_used = true;
+         }
+         Fast::LdIdx { d, b, i, sh, w, signed } => {
+-            g.ld_reg(0, b);
+-            g.ld_reg(1, i);
+-            g.a.add_lsl(0, 0, 1, sh as u32 & 31);
++            let base = g.read_reg(b);
++            let index = g.read_reg(i);
++            g.a.add_lsl(0, base, index, sh as u32 & 31);
+             g.load(w, signed, idx);
+             g.st_reg(0, d);
+             bus_used = true;
+         }
+         Fast::StIdx { s, b, i, sh, w } => {
+-            g.ld_reg(0, b);
+-            g.ld_reg(1, i);
+-            g.a.add_lsl(0, 0, 1, sh as u32 & 31);
++            let base = g.read_reg(b);
++            let index = g.read_reg(i);
++            g.a.add_lsl(0, base, index, sh as u32 & 31);
+             g.ld_reg(1, s);
+             g.store(w, idx);
+             bus_used = true;
+@@ -2080,12 +2125,14 @@
+     }
+     // the whole prefix must fit the call's limit, else back to Rust before running any of it
+     {
+-        let fits = g.a.label();
++        let exhausted = g.a.label();
+         g.a.add_imm(9, DONE, insns(ops) + then.len() as u32);
+         g.a.cmp(9, LIMIT);
+-        g.a.b_cond(AC::Ls, fits);
++        g.a.b_cond(AC::Hi, exhausted);
++        g.a.cold(true);
++        g.a.bind(exhausted);
+         g.exit_imm(pc0, 0);
+-        g.a.bind(fits);
++        g.a.cold(false);
+     }
+
+     if !(0x0200_0000..0x0400_0000).contains(&pc0) {
+@@ -2102,11 +2149,15 @@
+         g.a.ldr_lit_x(1, guard);
+         g.a.ldr_x(10, 1, 0);
+         g.a.cmp_x(9, 10);
+-        g.a.b_cond(AC::Eq, valid);
++        let recheck = g.a.label();
++        g.a.b_cond(AC::Ne, recheck);
++        g.a.cold(true);
++        g.a.bind(recheck);
+         g.a.mov_x(0, CTX);
+         g.call(h_ram_ok::<B> as *const () as u64);
+         g.a.cbnz(0, valid);
+         g.exit_imm(pc0, 0);
++        g.a.cold(false);
+         g.a.bind(valid);
+     }
+     if let Some(l) = probe_l {
+--- a/src/jit_a64.rs
++++ b/src/jit_a64.rs
+@@ -23,35 +23,63 @@
+
+ enum Fix { B26, B19, B14, Adr21 }
+
++// The hot stream ends in ret. Branch targets and literals from either
++// stream resolve in word units once the size of the hot stream is known.
++#[derive(Clone, Copy)]
++struct Position { word: usize, cold: bool }
++
++impl Position {
++    fn index(self, hot_len: usize) -> usize {
++        self.word + if self.cold { hot_len } else { 0 }
++    }
++}
++
+ pub struct Asm {
++    cold: Vec<u32>,
++    in_cold: bool,
+     pub code: Vec<u32>,
+-    labels: Vec<Option<usize>>,
+-    fixups: Vec<(usize, usize, Fix)>,
++    labels: Vec<Option<Position>>,
++    fixups: Vec<(Position, usize, Fix)>,
+     /// 64-bit constants `ldr_lit_x` loads, laid out after the code (`finish`), and the loads
+     /// that refer to them: (code index, pool index)
+     pool: Vec<u64>,
+-    pool_refs: Vec<(usize, usize)>,
++    pool_refs: Vec<(Position, usize)>,
+ }
+
+ #[allow(clippy::new_without_default, reason = "assembler construction reserves its expected code capacity")]
+ impl Asm {
+-    pub fn new() -> Self { Asm { code: Vec::with_capacity(256), labels: Vec::new(), fixups: Vec::new(), pool: Vec::new(), pool_refs: Vec::new() } }
++    pub fn new() -> Self { Asm { cold: Vec::new(), in_cold: false, code: Vec::with_capacity(256), labels: Vec::new(), fixups: Vec::new(), pool: Vec::new(), pool_refs: Vec::new() } }
+     #[allow(clippy::len_without_is_empty, reason = "the length is exposed as a code offset, not as a collection API")]
+     pub fn len(&self) -> usize { self.code.len() }
+     pub fn here(&self) -> usize { self.code.len() }
+-    fn e(&mut self, w: u32) { self.code.push(w); }
++    pub fn cold(&mut self, cold: bool) {
++        debug_assert_ne!(self.in_cold, cold);
++        self.in_cold = cold;
++    }
++
++    fn pos(&self) -> Position {
++        Position { word: if self.in_cold { self.cold.len() } else { self.code.len() }, cold: self.in_cold }
++    }
++
++    fn e(&mut self, w: u32) {
++        if self.in_cold { self.cold.push(w); } else { self.code.push(w); }
++    }
+
+     pub fn label(&mut self) -> Label { self.labels.push(None); Label(self.labels.len() - 1) }
+-    pub fn bind(&mut self, l: Label) { self.labels[l.0] = Some(self.code.len()); }
++    pub fn bind(&mut self, l: Label) { self.labels[l.0] = Some(self.pos()); }
+     pub fn is_bound(&self, l: Label) -> bool { self.labels[l.0].is_some() }
+
+     /// Resolve every branch to its label; every label must be bound. The literal pool follows
+     /// the code (8-byte aligned; nothing branches there).
+     pub fn finish(mut self) -> Vec<u32> {
++        assert!(!self.in_cold);
++        let hot_len = self.code.len();
++        self.code.append(&mut self.cold);
+         if !self.pool.is_empty() {
+             if self.code.len() % 2 == 1 { self.e(0xd503_201f); } // nop
+             let base = self.code.len();
+             for (at, i) in std::mem::take(&mut self.pool_refs) {
++                let at = at.index(hot_len);
+                 let off = (base + 2 * i) as i64 - at as i64;
+                 assert!((-(1 << 18)..(1 << 18)).contains(&off));
+                 self.code[at] |= ((off as u32) & 0x7ffff) << 5;
+@@ -59,7 +87,8 @@
+             for v in std::mem::take(&mut self.pool) { self.e(v as u32); self.e((v >> 32) as u32); }
+         }
+         for (at, l, kind) in std::mem::take(&mut self.fixups) {
+-            let target = self.labels[l].expect("unbound label");
++            let at = at.index(hot_len);
++            let target = self.labels[l].expect("unbound label").index(hot_len);
+             let off = target as i64 - at as i64;
+             match kind {
+                 Fix::B26 => { assert!((-(1 << 25)..(1 << 25)).contains(&off)); self.code[at] |= (off as u32) & 0x03ff_ffff; }
+@@ -82,12 +111,16 @@
+         if imm & 0xffff_0000 == 0 { self.movz(rd, imm, 0); }
+         else if imm & 0xffff == 0 { self.movz(rd, imm >> 16, 16); }
+         else if imm & 0xffff_0000 == 0xffff_0000 { self.movn(rd, !imm & 0xffff, 0); }
+-        else { self.movz(rd, imm & 0xffff, 0); self.movk(rd, imm >> 16, 16); }
++        else if imm.leading_zeros() + imm.count_ones() + imm.trailing_zeros() == 32 {
++            // ORR Wd, WZR, #mask. In particular, RAM length minus access width.
++            let rot = (32 - imm.trailing_zeros()) & 31;
++            self.e(0x3200_0000 | rot << 16 | (imm.count_ones() - 1) << 10 | ZR << 5 | rd);
++        } else { self.movz(rd, imm & 0xffff, 0); self.movk(rd, imm >> 16, 16); }
+     }
+     /// `ldr xd, =imm`: a 64-bit constant from the literal pool (one instruction; `mov64` is four).
+     pub fn ldr_lit_x(&mut self, rd: Reg, imm: u64) {
+         let i = self.pool.iter().position(|&v| v == imm).unwrap_or_else(|| { self.pool.push(imm); self.pool.len() - 1 });
+-        self.pool_refs.push((self.code.len(), i));
++        self.pool_refs.push((self.pos(), i));
+         self.e(0x5800_0000 | rd);
+     }
+     /// 64-bit immediate (addresses).
+@@ -210,19 +243,19 @@
+     pub fn ldp_post(&mut self, rt1: Reg, rt2: Reg, rn: Reg, off: i32) { self.e(0xa8c0_0000 | (((off / 8) as u32) & 0x7f) << 15 | rt2 << 10 | rn << 5 | rt1); }
+
+     // ---------------------------------------------------------------- control
+-    pub fn b(&mut self, l: Label) { self.fixups.push((self.code.len(), l.0, Fix::B26)); self.e(0x1400_0000); }
+-    pub fn b_cond(&mut self, c: Cond, l: Label) { self.fixups.push((self.code.len(), l.0, Fix::B19)); self.e(0x5400_0000 | c as u32); }
+-    pub fn cbz(&mut self, rt: Reg, l: Label) { self.fixups.push((self.code.len(), l.0, Fix::B19)); self.e(0x3400_0000 | rt); }
+-    pub fn cbnz(&mut self, rt: Reg, l: Label) { self.fixups.push((self.code.len(), l.0, Fix::B19)); self.e(0x3500_0000 | rt); }
+-    pub fn cbz_x(&mut self, rt: Reg, l: Label) { self.fixups.push((self.code.len(), l.0, Fix::B19)); self.e(0xb400_0000 | rt); }
+-    pub fn cbnz_x(&mut self, rt: Reg, l: Label) { self.fixups.push((self.code.len(), l.0, Fix::B19)); self.e(0xb500_0000 | rt); }
++    pub fn b(&mut self, l: Label) { self.fixups.push((self.pos(), l.0, Fix::B26)); self.e(0x1400_0000); }
++    pub fn b_cond(&mut self, c: Cond, l: Label) { self.fixups.push((self.pos(), l.0, Fix::B19)); self.e(0x5400_0000 | c as u32); }
++    pub fn cbz(&mut self, rt: Reg, l: Label) { self.fixups.push((self.pos(), l.0, Fix::B19)); self.e(0x3400_0000 | rt); }
++    pub fn cbnz(&mut self, rt: Reg, l: Label) { self.fixups.push((self.pos(), l.0, Fix::B19)); self.e(0x3500_0000 | rt); }
++    pub fn cbz_x(&mut self, rt: Reg, l: Label) { self.fixups.push((self.pos(), l.0, Fix::B19)); self.e(0xb400_0000 | rt); }
++    pub fn cbnz_x(&mut self, rt: Reg, l: Label) { self.fixups.push((self.pos(), l.0, Fix::B19)); self.e(0xb500_0000 | rt); }
+     /// `tbz xt, #bit, label` (bit may be up to 63 — the test is on the 64-bit register)
+-    pub fn tbz(&mut self, rt: Reg, bit: u32, l: Label) { let at = self.code.len(); self.e(0x3600_0000 | (bit >> 5) << 31 | (bit & 31) << 19 | rt); self.tb_fix(at, l); }
+-    pub fn tbnz(&mut self, rt: Reg, bit: u32, l: Label) { let at = self.code.len(); self.e(0x3700_0000 | (bit >> 5) << 31 | (bit & 31) << 19 | rt); self.tb_fix(at, l); }
+-    fn tb_fix(&mut self, at: usize, l: Label) { self.fixups.push((at, l.0, Fix::B14)); }
++    pub fn tbz(&mut self, rt: Reg, bit: u32, l: Label) { let at = self.pos(); self.e(0x3600_0000 | (bit >> 5) << 31 | (bit & 31) << 19 | rt); self.tb_fix(at, l); }
++    pub fn tbnz(&mut self, rt: Reg, bit: u32, l: Label) { let at = self.pos(); self.e(0x3700_0000 | (bit >> 5) << 31 | (bit & 31) << 19 | rt); self.tb_fix(at, l); }
++    fn tb_fix(&mut self, at: Position, l: Label) { self.fixups.push((at, l.0, Fix::B14)); }
+     pub fn blr(&mut self, rn: Reg) { self.e(0xd63f_0000 | rn << 5); }
+     pub fn br(&mut self, rn: Reg) { self.e(0xd61f_0000 | rn << 5); }
+     pub fn ret(&mut self) { self.e(0xd65f_03c0); }
+     /// `adr xd, label`
+-    pub fn adr(&mut self, rd: Reg, l: Label) { self.fixups.push((self.code.len(), l.0, Fix::Adr21)); self.e(0x1000_0000 | rd); }
+-}
++    pub fn adr(&mut self, rd: Reg, l: Label) { self.fixups.push((self.pos(), l.0, Fix::Adr21)); self.e(0x1000_0000 | rd); }
++}
