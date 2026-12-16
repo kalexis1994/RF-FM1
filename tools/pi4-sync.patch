@@ -1,0 +1,323 @@
+--- a/fm1-core/src/lib.rs
++++ b/fm1-core/src/lib.rs
+@@ -202,6 +202,16 @@
+     {
+         a == b
+     }
++}
++
++/// Shape of a decoded queue wait in immutable XIP. Never cache data
++/// addresses, the mailbox contents or the guest's timer value.
++#[derive(Clone, Copy, Debug)]
++struct TimerPoll {
++    pcs: [u32; 10],
++    end_pc: u32,
++    x: u8, y: u8, q: u8, status: u8, clock: u8, start: u8,
++    head: u32, tail: u32, flag: u32, off: u32, timeout: u32,
+ }
+
+ /// CPU architectural state.
+@@ -367,6 +377,7 @@
+     pub pc_win: Option<[(u32, u32); 2]>,
+     /// `run_fast` stopped at a block outside the PC limits (the runner takes it)
+     pub pc_trip: bool,
++    timer_poll: Option<TimerPoll>,
+     /// the block running is outside the PC limits (tripped already)
+     pc_out: bool,
+     /// The FM-1's cycle costs (`op_cost8`) on top of the one tick an instruction takes, for a
+@@ -430,6 +441,136 @@
+ }
+
+ impl Cpu {
++    /// CPU1 can answer the scheduler's idle question without entering the
++    /// JIT for a three-op job poll. Only accept a full, unchanged lap.
++    pub fn idle_ram_poll(&self, version: u64, read: impl FnOnce(u32) -> Option<u32>) -> bool {
++        if self.bmap.is_empty() || self.no_ram_blocks || self.pc_win.is_some() || self.pc_out || self.pc_trip ||
++            self.pair_pending.is_some() || !self.pred_skips.is_empty() || self.rep_end != 0 ||
++            self.hold_irq != 0 || self.cost_model || trace_on() { return false; }
++        let id = self.bmap[icache_slot(self.pc)];
++        if id == 0 { return false; }
++        let i = id as usize - 1;
++        let b = self.blocks[i];
++        if b.pc != self.pc || b.ops != 3 || self.bver[i] != version { return false; }
++        let p = b.start as usize;
++        let ops = &self.bops[p..p + 3];
++        let [BOp { fast: Fast::LdW { d, b, off }, .. }, BOp { fast: Fast::Nop, .. },
++             BOp { fast: Fast::BrR { a, b: cmp, cond: Cond::Eq, target }, .. }] = ops else { return false };
++        if *target != self.pc || d != a || ops.iter().any(|o| o.careful || o.pair_head) {
++            return false;
++        }
++        let value = self.regs[(d & 15) as usize];
++        self.regs[(cmp & 15) as usize] == value &&
++            read(self.regs[(b & 15) as usize].wrapping_add(*off)) == Some(value)
++    }
++
++    /// Batch queue-wait instructions in one CPU0 slice. The caller guarantees
++    /// stable RAM, immutable XIP and a side-effect-free monotonic counter
++    /// advancing by at most one count per tick until the supplied limit.
++    /// The first instruction's tick has already been paid.
++    #[inline(never)]
++    pub fn try_timer_wait(&mut self, limit: u32, ram: impl Fn(u32) -> Option<u32>,
++                          timer: impl Fn(u32) -> Option<u32>) -> Option<u32> {
++        if limit < 20 || !self.jit_on || self.cost_model || self.pc_out || self.pc_trip ||
++           self.pair_pending.is_some() || !self.pred_skips.is_empty() || self.rep_end != 0 ||
++           self.hold_irq != 0 || trace_on() { return None; }
++        // Resolve only on a decoded NOP. A slice can subsequently
++        // resume anywhere in this loop, with different RAM and registers.
++        let poll = match self.timer_poll {
++            Some(p) if (p.pcs[0]..p.end_pc).contains(&self.pc) => p,
++            _ => {
++                if !self.icache.get(icache_slot(self.pc)).is_some_and(|l| matches!(l.fast, Some(Fast::Nop))) {
++                    return None;
++                }
++                let p = self.decode_timer_poll()?;
++                self.timer_poll = Some(p);
++                p
++            }
++        };
++        let TimerPoll { pcs, x, y, q, status, clock, start, head, tail, flag, off, timeout, end_pc } = poll;
++        if self.pc_win.is_some_and(|w| !w.iter().any(|&(a,b)| a <= pcs[0] && end_pc - 1 <= b)) {
++            return None;
++        }
++        let r = |i:u8| self.regs[i as usize];
++        if r(clock).wrapping_add(off) != 0x10804 { return None; }
++        let first = ram(r(q).wrapping_add(head))?;
++        let second = ram(r(q).wrapping_add(tail))?;
++        if first == second || ram(r(status).wrapping_add(flag))? != 0 { return None; }
++        let phase = pcs.iter().position(|&p| p == self.pc)?;
++        // Loads from the previous slice may predate a CPU1 store.
++        if match phase {
++            2 => r(x) == second,
++            3 => r(x) == r(y),
++            5 => r(x) != 0,
++            7 => r(x).wrapping_sub(r(start)) >= timeout,
++            8 => r(x) >= timeout,
++            9 => r(x) >= r(y),
++            _ => false,
++        } { return None; }
++        // End is the next instruction. The timer is read at index 6,
++        // so its last sample precedes that position by 1..=10 ticks.
++        let end = (phase + limit as usize) % 10;
++        let last = limit - 1 - ((end + 3) % 10) as u32;
++        let raw = timer(last)?;
++        let dt = raw.wrapping_sub(r(start));
++        // The elapsed count can only wrap if it ends below the tick span.
++        if dt >= timeout || (dt < last && dt < timer(0)?.wrapping_sub(r(start))) { return None; }
++        // In phase 7 the most recent counter read has not reached SUB.
++        // Preserve the flags from the preceding lap in that case.
++        let sub = if end == 7 { timer(last - 10)? } else { raw };
++        self.flags = add_flags(sub, !r(start), 1).1;
++        self.regs[x as usize] = match end {
++            2..=4 => first,
++            5 | 6 => 0,
++            7 => raw,
++            _ => dt,
++        };
++        self.regs[y as usize] = if (3..=8).contains(&end) { second } else { timeout };
++        self.pc = pcs[end];
++        self.insn_count += limit as u64;
++        Some(limit)
++    }
++
++    #[cold]
++    fn decode_timer_poll(&self) -> Option<TimerPoll> {
++        let line = |pc| {
++            let l = self.icache.get(icache_slot(pc))?;
++            (l.pc == pc && !l.careful && !l.pair_head).then_some((l.fast?, l.len as u32))
++        };
++        let base = self.pc;
++        if !(0x0200_0000..0x0400_0000).contains(&base) { return None; }
++        let mut pc = base;
++        let mut pcs = [0; 10];
++        let mut ops = [Fast::Nop; 10];
++        for i in 0..10 {
++            pcs[i] = pc;
++            let (op, len) = line(pc)?;
++            ops[i] = op;
++            pc += len;
++        }
++        if pc > 0x0400_0000 {
++            return None;
++        }
++        let [
++            Fast::Nop,
++            Fast::LdW { d: x, b: q, off: head },
++            Fast::LdW { d: y, b: q2, off: tail },
++            Fast::BrR { a, b, cond: Cond::Eq, .. },
++            Fast::LdW { d: f, b: status, off: flag },
++            Fast::BrINe { a: test, v: 0, .. },
++            Fast::LdW { d: t, b: clock, off },
++            Fast::Alu3 { d, a: src, b: start, op: Op::Sub },
++            Fast::MovI { d: bound, v: timeout },
++            Fast::BrR { a: elapsed, b: max, cond: Cond::LtU, target },
++        ] = ops else { return None };
++        if target != base || q != q2 || x == y || [a, f, test, t, d, src, elapsed] != [x; 7] ||
++           [b, bound, max] != [y; 3] || x >= 16 || y >= 16 ||
++           [q, status, clock, start].iter().any(|&r| r >= 16 || r == x || r == y) {
++            return None;
++        }
++        Some(TimerPoll { pcs, x, y, q, status, clock, start, head, tail, flag, off, timeout, end_pc: pc })
++    }
++
+     /// The core's state when it is plain: no pair in flight, no predicated block, no repeat
+     /// loop, no interrupt in progress, no glued pair cut (None otherwise).
+     pub fn plain_state(&self) -> Option<PlainState> {
+@@ -4854,6 +4995,101 @@
+ #[cfg(test)]
+ mod tests {
+     use super::*;
++
++    fn poll_cpu() -> Cpu {
++        let base = 0x0200_0000;
++        let mut cpu = Cpu::new(base);
++        cpu.jit_on = true;
++        let ops = [
++            Fast::Nop,
++            Fast::LdW { d: 2, b: 6, off: 4 },
++            Fast::LdW { d: 3, b: 6, off: 8 },
++            Fast::BrR { a: 2, b: 3, cond: Cond::Eq, target: 0 },
++            Fast::LdW { d: 2, b: 7, off: 12 },
++            Fast::BrINe { a: 2, v: 0, target: 0 },
++            Fast::LdW { d: 2, b: 9, off: 0 },
++            Fast::Alu3 { d: 2, a: 2, b: 1, op: Op::Sub },
++            Fast::MovI { d: 3, v: 5000 },
++            Fast::BrR { a: 2, b: 3, cond: Cond::LtU, target: base },
++        ];
++        cpu.icache = vec![Line::EMPTY; 32];
++        let mut pc = base;
++        for (fast, len) in ops.into_iter().zip([2,4,4,4,4,2,4,2,6,4]) {
++            cpu.icache[icache_slot(pc)] = Line { pc, len, fast: Some(fast), ..Line::EMPTY };
++            pc += len as u32;
++        }
++        cpu.regs[1] = u32::MAX - 40;
++        cpu.regs[9] = 0x10804;
++        cpu
++    }
++
++    #[test]
++    fn timer_wait_matches_ops_at_every_slice_boundary() {
++        let mut ram = FlatRam::new(vec![0; 0x10808]);
++        ram.write32(4, 42);
++        ram.write32(8, 43);
++        let mut fast = poll_cpu();
++        let mut slow = poll_cpu();
++        let mut tick = 0;
++        // Cross the 32-bit absolute timer wrap. Visit each entry phase and
++        // each exit phase without resetting the queue or scratch registers.
++        for _ in 0..10 {
++            for k in 20..30 {
++                let timer = |i:u32| (u32::MAX-24).wrapping_add((tick+i)*24/55);
++                assert_eq!(fast.try_timer_wait(k, |a| match a { 4 => Some(42), 8 => Some(43), 12 => Some(0), _ => None }, |i| Some(timer(i))), Some(k));
++                for i in 0..k {
++                    ram.write32(0x10804, timer(i));
++                    let l = slow.icache[icache_slot(slow.pc)];
++                    let next = slow.pc + l.len as u32;
++                    slow.pc = slow.exec_fast(&mut ram, l.fast.unwrap(), next).unwrap_or(next);
++                }
++                tick += k;
++                assert_eq!((fast.pc, fast.regs, fast.flags, fast.insn_count),
++                           (slow.pc, slow.regs, slow.flags, tick as u64));
++            }
++            // Sum of lengths is 245. Shift by another 6 to advance one phase.
++            let timer = |i:u32| (u32::MAX-24).wrapping_add((tick+i)*24/55);
++            assert_eq!(fast.try_timer_wait(26, |a| match a { 4 => Some(42), 8 => Some(43), 12 => Some(0), _ => None }, |i| Some(timer(i))), Some(26));
++            slow.pc = fast.pc;
++            slow.regs = fast.regs;
++            tick += 26;
++        }
++    }
++
++    #[test]
++    fn timer_wait_falls_back_before_observable_changes() {
++        let mut cpu = poll_cpu();
++        cpu.regs[1] = 0;
++        let read = |a| Some(if a == 4 { 1 } else { 0 });
++        assert_eq!(cpu.try_timer_wait(128, read, |i| Some(4900+i)), None);
++        assert_eq!(cpu.try_timer_wait(128, read, |i| Some((u32::MAX-10).wrapping_add(i))), None);
++        assert_eq!(cpu.try_timer_wait(128, |_| Some(0), Some), None);
++        assert_eq!(cpu.try_timer_wait(128, |a| if a == 12 { None } else { read(a) }, Some), None);
++        assert_eq!(cpu.try_timer_wait(128, read, |_| None), None);
++        assert_eq!(cpu.try_timer_wait(19, read, Some), None);
++        // A head value loaded before CPU1's turn can already equal the new tail.
++        cpu.pc = cpu.timer_poll.unwrap().pcs[2];
++        cpu.regs[2] = 0;
++        assert_eq!(cpu.try_timer_wait(128, read, Some), None);
++        assert_eq!(cpu.insn_count, 0);
++    }
++
++    #[test]
++    fn idle_poll_rechecks_word_and_ram_code_version() {
++        let mut cpu = Cpu::new(0x0200_0000);
++        cpu.bmap = vec![1];
++        cpu.blocks.push(Block { pc: cpu.pc, start: 0, bytes: 6, ops: 3, instructions: 3 });
++        cpu.bver.push(3);
++        for fast in [Fast::LdW { d: 2, b: 4, off: 4 }, Fast::Nop,
++                     Fast::BrR { a: 2, b: 1, cond: Cond::Eq, target: cpu.pc }] {
++            cpu.bops.push(BOp { fast, len: 2, careful: false, pair_head: false, glue: false });
++        }
++        assert!(cpu.idle_ram_poll(3, |a| (a == 4).then_some(0)));
++        assert!(!cpu.idle_ram_poll(3, |_| Some(1)));
++        assert!(!cpu.idle_ram_poll(4, |_| Some(0)));
++        cpu.hold_irq = 1;
++        assert!(!cpu.idle_ram_poll(3, |_| Some(0)));
++    }
+
+     /// The micro-ops for the ISR wrappers' instructions and the others that went through
+     /// exec_syntax (`[--sp] = {psr, rets, reti}` and the other special-register lists, the block
+--- a/fm1-soc/src/machine.rs
++++ b/fm1-soc/src/machine.rs
+@@ -898,6 +898,21 @@
+         // charge its misses, and a misaligned access raised in a probe that is then undone would
+         // stay raised
+         let exact = soc.xip_cache.is_none() && !soc.strict_align && !cpu.cost_model;
++        if exact && soc.loop_skip.enabled && soc.cpu1_running && soc.periph.in_isr &&
++           !soc.cpu1_release && soc.waits[0].is_none() {
++            // cpu0_between already took any deliverable interrupt. These
++            // ten ops cannot change masks or raise new requests.
++            let room = (n - done).min(SLICE).min(soc.periph.tick_room().min(SLICE as u64) as u32 + 1);
++            if let Some(k) = cpu.try_timer_wait(room, |addr| {
++                let offset = addr.wrapping_sub(RAM_BASE);
++                (addr & 3 == 0 && offset as u64 + 4 <= soc.ram.len() as u64)
++                    .then(|| soc.ram.read32(offset))
++            }, |i| soc.periph.timer_wait_count(i)) {
++                soc.periph.cycles += (k - 1) as u64;
++                done += k;
++                continue;
++            }
++        }
+         let beyond = soc.loop_skip.beyond;
+         if soc.loop_skip.enabled && exact && !soc.cpu1_release && (n - done).saturating_add(beyond) >= PROBE_MIN && !soc.periph.any_pending() && soc.loop_skip.may_probe(now) {
+             if soc.periph.next_due < soc.periph.cycles + PROBE_MIN as u64 {
+@@ -1005,6 +1020,18 @@
+             return Ok(0);
+         }
+         soc.cpu1_idle = false;
++    }
++    if until.is_none() && (3..=SLICE as u64).contains(&cycles) && c1.jit_on && c1.stop_checks &&
++        soc.loop_skip.enabled && soc.core1_ticks == 0 && soc.flaky_core1.is_none() && !soc.strict_align && soc.xip_cache.is_none() &&
++        !soc.periph.any_pending() && soc.waits[1].is_none() && !soc.periph.core1_polls &&
++        c1.idle_ram_poll(soc.ram.code_writes, |a| {
++            let offset = a.wrapping_sub(RAM_BASE);
++            (a & 3 == 0 && offset as u64 + 4 <= soc.ram.len() as u64).then(|| soc.ram.read32(offset))
++        }) {
++        c1.stop_io = 0;
++        c1.stop_rest = 0;
++        c1.insn_count += 3;
++        return Ok(3);
+     }
+     let probe = (c1.pc, c1.regs, c1.sp);
+     c1.probe[..16].copy_from_slice(&c1.regs);
+--- a/fm1-soc/src/periph.rs
++++ b/fm1-soc/src/periph.rs
+@@ -957,6 +957,11 @@
+
+     // ---- registers ------------------------------------------------------
+
++    pub(crate) fn timer_wait_count(&self, ticks: u32) -> Option<u32> {
++        if self.t4_con & 1 == 0 || !self.in_isr || self.core1_load || self.hz < T4_HZ { return None; }
++        Some(mul_div(self.cycles - self.t4_base + ticks as u64, T4_HZ, self.hz))
++    }
++
+     pub(crate) fn read_t4_count(&mut self) -> u32 {
+         if self.t4_con & 1 == 0 {
+             return 0;
