@@ -13,6 +13,7 @@ REV = "59842cab93571ad73a763165e5e730c0c946f928"
 GIT = "https://github.com/joakimeriksson/fm1-emu.git"
 PATCH = ROOT / "tools/pi4-jit.patch"
 SYNC = ROOT / "tools/pi4-sync.patch"
+DSP = ROOT / "tools/pi4-dsp.patch"
 
 
 def run(*cmd):
@@ -29,8 +30,8 @@ def prepare():
         if pkg["source"] != f"git+{GIT}?rev={REV}#{REV}":
             raise RuntimeError(f"{name} changed. Review the Pi patches against the new revision.")
         packages.append(pkg)
-    jit, sync = [p.read_bytes().replace(b"\r\n", b"\n") for p in (PATCH, SYNC)]
-    key = hashlib.sha256(REV.encode() + jit + sync + Path(__file__).read_bytes()).hexdigest()[:16]
+    jit, sync, dsp = [p.read_bytes().replace(b"\r\n", b"\n") for p in (PATCH, SYNC, DSP)]
+    key = hashlib.sha256(REV.encode() + jit + sync + dsp + Path(__file__).read_bytes()).hexdigest()[:16]
     dest = ROOT / "target" / ("fm1-pi-" + key)
     if not dest.is_dir():
         dest.parent.mkdir(exist_ok=True)
@@ -64,7 +65,7 @@ publish = false
 {dependency}
 """
                 (folder / "Cargo.toml").write_text(manifest, encoding="utf-8")
-            for folder, patch in [(stage / "fm1-core", jit), (stage, sync)]:
+            for folder, patch in [(stage / "fm1-core", jit), (stage, sync), (stage, dsp)]:
                 subprocess.run(["git", "apply", "--directory=" + folder.relative_to(ROOT).as_posix(),
                                 "--whitespace=error", "-"], cwd=ROOT, input=patch, check=True)
             stage.rename(dest)

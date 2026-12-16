@@ -18,6 +18,34 @@ def worker_seconds():
     return time.process_time() - time.thread_time()
 
 
+def worker_snapshot():
+    """Linux CPU runtime in ns and last processor, indexed by kernel TID."""
+    snapshot = {}
+    for task in Path('/proc/self/task').iterdir():
+        try:
+            name = (task / 'comm').read_text().strip()
+            if not name.startswith('RF-FM1'):
+                continue
+            # The thread name in stat may contain spaces or parentheses.
+            fields = (task / 'stat').read_text().rsplit(')', 1)[1].split()
+            runtime = int((task / 'schedstat').read_text().split()[0])
+            snapshot[task.name] = (name, runtime, int(fields[39 - 3]))
+        except (FileNotFoundError, ProcessLookupError):
+            continue
+    return snapshot
+
+
+def worker_usage(before, after):
+    # Endpoint CPU IDs are samples. Linux can migrate a thread in between.
+    rows = []
+    for tid, (name, end, last) in after.items():
+        _, start, first = before.get(tid, (name, 0, None))
+        rows.append(dict(name=name, pre_cpu_ms=round(start / 1e6, 2),
+                         stress_cpu_ms=round((end - start) / 1e6, 2),
+                         start_core=first, end_core=last))
+    return rows
+
+
 def temperature():
     sensor = Path('/sys/class/thermal/thermal_zone0/temp')
     return round(int(sensor.read_text()) / 1000, 1) if sensor.exists() else None
@@ -129,6 +157,8 @@ def run(dll, args, item):
                         if index == 26 and i == edge:
                             pending = (i * frames, 0, get(3))
             if k == 0:
+                if args.thread_stats:
+                    workers = worker_snapshot()
                 cpu_start = worker_seconds()
                 wall_start = time.monotonic()
                 gaps_pre, dma_pre, screens_pre = int(get(3)), int(get(11)), screens
@@ -163,7 +193,10 @@ def run(dll, args, item):
                     pending = None
         wall = time.monotonic() - wall_start
         cpu = worker_seconds() - cpu_start
-        return dict(name=item['name'], version=item['version'], block=frames, lead=get(9),
+        details = {}
+        if args.thread_stats:
+            details["workers"] = worker_usage(workers, worker_snapshot())
+        return dict(**details, name=item['name'], version=item['version'], block=frames, lead=get(9),
                     mhz=int(get(10)), stress=args.stress, notes=0 if drums else args.notes,
                     interval=args.interval, boot_s=round(ready-start, 2),
                     onset_ms=onsets, median_ms=round(statistics.median(onsets), 2) if onsets else None,
@@ -191,6 +224,8 @@ if __name__ == '__main__':
     parser.add_argument('--stress', type=int, default=8)
     parser.add_argument('--pcm-hash', action='store_true', help='Hash post-ready stereo PCM for regression tests')
     parser.add_argument('--no-panel', action='store_true')
+    parser.add_argument('--thread-stats', action='store_true',
+                        help='Sample Linux worker CPU time and core IDs at stress boundaries')
     parser.add_argument('--require-clean', action='store_true',
                         help='Fail after all runs on missing signal, incomplete blocks, DMA warnings or MIDI drops')
     parser.add_argument('names', nargs='*')

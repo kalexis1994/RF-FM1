@@ -2,9 +2,9 @@
 
 ## Raspberry Pi 4 Model B
 
-See [0.3.7 CPU synchronization measurements](PI4-SYNC.md) for the current
+See [0.3.8 DSP and worker measurements](PI4-DSP.md) for the current
 CoralFlower results and [0.3.6 firmware profiles](PI4-CORAL.md) for the
-nine tuned defaults. Earlier measurements are available for
+nine tuned defaults. See also the [0.3.7 CPU synchronization results](PI4-SYNC.md),
 [0.3.5](PI4-JIT.md), [0.3.4](PI4-PROFILES.md) and [0.3.3](PI4-FIRMWARE.md).
 
 The Pi build script enables the Cortex-A72 JIT changes and tuned defaults.
@@ -32,10 +32,10 @@ rustup target add aarch64-unknown-linux-gnu
 ~~~
 
 If several RackForge builds are present, pass `-Store` to select the
-matching packager. The 0.3.7 measurements used
+matching packager. The 0.3.8 measurements used
 `../rackforge/target/rf-fm1-ui/release/rackforge-store.exe`.
 
-The script applies the ARM64 JIT and CPU synchronization patches to local
+The script applies the ARM64 JIT, CPU synchronization and DSP patches to local
 copies of fm1-core and fm1-soc under the ignored target directory.
 Cargo uses these copies for this build only.
 Use the optional switch `-UpstreamJit` to rebuild with the original JIT

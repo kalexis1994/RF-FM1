@@ -1,0 +1,703 @@
+--- a/fm1-core/src/jit.rs
++++ b/fm1-core/src/jit.rs
+@@ -253,8 +253,148 @@
+     }
+ }
+
++
++#[cfg(target_arch = "aarch64")]
++#[derive(Clone, Copy, PartialEq, Eq)]
++struct Window {
++    ram_base: u32,
++    ram_len: u32,
++    watched: bool,
++    xip_base: u32,
++    xip_len: u32,
++}
++
++#[cfg(target_arch = "aarch64")]
++impl From<&JitMem> for Window {
++    fn from(m: &JitMem) -> Self {
++        Self {
++            ram_base: m.ram_base,
++            ram_len: m.ram_len,
++            watched: !m.ram_code.is_null(),
++            xip_base: m.xip_base,
++            xip_len: m.xip_len,
++        }
++    }
++}
++
++// Only the renderer installs code, patches branches and owns the emulated
++// bus. A helper gets copies of decoded XIP ops and numeric layout constants.
++// It emits bytes but never executes them or dereferences a guest pointer.
++#[cfg(all(target_arch = "aarch64", target_os = "linux"))]
++mod prepare {
++    use super::*;
++    use std::sync::mpsc::{sync_channel, SyncSender, Receiver};
++    use std::thread::{self, JoinHandle};
++
++    type Job = Box<dyn FnOnce() + Send>;
++    type Product = (Asm, usize, Kept);
++    const SLOTS: usize = 64;
++
++    struct Ticket {
++        id: usize,
++        pc: u32,
++        window: Window,
++        stops: bool,
++        result: Receiver<Product>,
++    }
++
++    #[derive(Default)]
++    pub(super) struct Worker {
++        queued: usize,
++        reused: usize,
++        inbox: Option<SyncSender<Job>>,
++        handle: Option<JoinHandle<()>>,
++        pending: Vec<Option<Ticket>>,
++    }
++
++    impl Drop for Worker {
++        fn drop(&mut self) {
++            self.inbox.take();
++            if let Some(thread) = self.handle.take() {
++                let _ = thread.join();
++                if std::env::var_os("RF_FM1_JIT_STATS").is_some() {
++                    eprintln!("RF-FM1 JIT queued={} reused={}", self.queued, self.reused);
++                }
++            }
++        }
++    }
++
++    impl Worker {
++        fn start(&mut self, second: bool) {
++            self.pending.resize_with(SLOTS, || None);
++            if thread::available_parallelism().map_or(true, |n| n.get() < 3) {
++                return;
++            }
++            let (tx, rx) = sync_channel::<Job>(16);
++            let name = if second { "RF-FM1 JIT1" } else { "RF-FM1 JIT0" };
++            if let Ok(handle) = thread::Builder::new().name(name.into()).spawn(move || {
++                while let Ok(job) = rx.recv() {
++                    job();
++                }
++            }) {
++                self.inbox = Some(tx);
++                self.handle = Some(handle);
++            }
++        }
++
++        pub(super) fn clear(&mut self) {
++            // Each request has a private reply channel. Even a job already
++            // running at reset cannot deliver code to a reused block ID.
++            self.pending.fill_with(|| None);
++        }
++
++        pub(super) fn submit<B: Bus>(&mut self, id: usize, pc: u32, ops: &[crate::BOp],
++                                    window: Window, itab: u64, stops: bool) {
++            if !(0x0200_0000..0x0400_0000).contains(&pc) || ops.is_empty()
++                || ops.len() > 64 || ops.iter().any(|o| o.careful || matches!(o.fast, Fast::Swap { .. })) {
++                return;
++            }
++            if self.pending.is_empty() { self.start(stops); }
++            let Some(inbox) = &self.inbox else { return };
++            let (send, result) = sync_channel(1);
++            let block = ops.to_vec();
++            let job = Box::new(move || {
++                let mut kept = Kept::default();
++                if let Some((asm, body)) = emit_block::<B>(&block, &[], &[], pc, window,
++                        None, &mut kept, false, itab, stops.then_some(true)) {
++                    let _ = send.try_send((asm, body, kept));
++                }
++            });
++            if inbox.try_send(job).is_ok() {
++                self.queued += 1;
++                self.pending[id % SLOTS] = Some(Ticket { id, pc, window, stops, result });
++            }
++        }
++
++        pub(super) fn take(&mut self, id: usize, pc: u32, window: Window, stops: bool) -> Option<Product> {
++            let slot = self.pending.get_mut(id % SLOTS)?;
++            let ticket = slot.as_ref()?;
++            if (ticket.id, ticket.pc, ticket.window, ticket.stops) != (id, pc, window, stops) {
++                return None;
++            }
++            let product = slot.take()?.result.try_recv().ok()?;
++            self.reused += 1;
++            Some(product)
++        }
++    }
++
++    #[test]
++    fn dsp_reset_cancels_queued_replies() {
++        let mut worker = Worker::default();
++        worker.pending.resize_with(SLOTS, || None);
++        let (send, result) = sync_channel(1);
++        let window = Window { ram_base: 0, ram_len: 0, watched: false, xip_base: 0, xip_len: 0 };
++        worker.pending[7] = Some(Ticket { id: 7, pc: 0x02000000, window, stops: false, result });
++        worker.clear();
++        assert!(send.try_send((Asm::new(), 0, Kept::default())).is_err());
++        assert!(worker.take(7, 0x02000000, window, false).is_none());
++    }
++}
++
+ /// JIT state kept in the Cpu.
+ pub struct Jit {
++    #[cfg(all(target_arch = "aarch64", target_os = "linux"))]
++    worker: prepare::Worker,
+     cache: CodeCache,
+     /// per block: runs counted until hot, then the compiled entry (or a failure)
+     state: Vec<Entry>,
+@@ -366,7 +506,10 @@
+         // (the mapping first: a host that refuses it gets None before anything else is made)
+         let cache = CodeCache::new(64 << 20)?;
+         let itab = (0..1 << ITAB_BITS).map(itab_empty).collect();
+-        Some(Jit { cache, state: Vec::new(), guards: Vec::new(), kept: Kept::default(), profile, itab, stops: false })
++        Some(Jit {
++            #[cfg(all(target_arch = "aarch64", target_os = "linux"))]
++            worker: prepare::Worker::default(),
++            cache, state: Vec::new(), guards: Vec::new(), kept: Kept::default(), profile, itab, stops: false })
+     }
+
+     /// The dispatch result for a block that no longer needs warmup or compilation.
+@@ -410,6 +553,12 @@
+             Entry::Code(p, q) => if inside { q } else { Some(p) },
+             Entry::No => None,
+             Entry::Cold(c) if c + 1 < HOT => {
++                // Start early enough to overlap with the remaining interpreted
++                // visits. Code only becomes visible at the normal HOT threshold.
++                #[cfg(all(target_arch = "aarch64", target_os = "linux"))]
++                if c + 1 == HOT / 2 && !self.profile && !cfg!(test) {
++                    self.worker.submit::<B>(id, pc0, ops, mem.into(), self.itab.as_ptr() as u64, self.stops);
++                }
+                 self.state[id] = Entry::Cold(c + 1);
+                 None
+             }
+@@ -427,11 +576,11 @@
+                 let with_if = then.is_some();
+                 let plen = plen + with_if as usize;
+                 let whole = plen == ops.len() && !with_if;
+-                let e = match self.compile_prefix::<B>(&ops[..plen], swaps, then.unwrap_or(&[]), pc0, mem, table, true, whole) {
++                let e = match self.compile_prefix::<B>(id, &ops[..plen], swaps, then.unwrap_or(&[]), pc0, mem, table, true, whole) {
+                     None => Entry::No,
+                     Some(p) if !with_if => Entry::Code(p, Some(p).filter(|p| p.inside_ok)),
+                     // (the ops before the if-else block, for runs inside a construct)
+-                    Some(p) => Entry::Code(p, self.compile_prefix::<B>(&ops[..plen - 1], swaps, &[], pc0, mem, false, false, false).filter(|q| q.inside_ok)),
++                    Some(p) => Entry::Code(p, self.compile_prefix::<B>(id, &ops[..plen - 1], swaps, &[], pc0, mem, false, false, false).filter(|q| q.inside_ok)),
+                 };
+                 self.state[id] = e;
+                 match e {
+@@ -446,13 +595,24 @@
+     /// over RAM may go in the computed jumps' table; `listed`: it goes there at all (the block's
+     /// own prefix: a pc has one body there).
+     #[allow(clippy::too_many_arguments)]
+-    fn compile_prefix<B: Bus>(&mut self, ops: &[crate::BOp], swaps: &[(Fast, Fast, u8)], then: &[crate::BOp], pc0: u32, mem: &JitMem, table: bool, listed: bool, whole: bool) -> Option<Prefix> {
++    fn compile_prefix<B: Bus>(&mut self, _id: usize, ops: &[crate::BOp], swaps: &[(Fast, Fast, u8)], then: &[crate::BOp], pc0: u32, mem: &JitMem, table: bool, listed: bool, whole: bool) -> Option<Prefix> {
+         if ops.is_empty() {
+             return None;
+         }
+         let itab = self.itab.as_ptr() as u64;
+         let stops = self.stops.then_some(whole);
+-        let (code, body) = compile::<B>(ops, swaps, then, pc0, mem, &mut self.guards, &mut self.kept, self.profile, itab, stops)?;
++        let prepared = None;
++        #[cfg(all(target_arch = "aarch64", target_os = "linux"))]
++        let prepared = if whole && listed && !self.profile {
++            self.worker.take(_id, pc0, mem.into(), self.stops).map(|(asm, body, mut kept)| {
++                self.kept.ops.append(&mut kept.ops);
++                (asm, body)
++            })
++        } else { prepared };
++        let (code, body) = match prepared {
++            Some(code) => code,
++            None => compile::<B>(ops, swaps, then, pc0, mem, &mut self.guards, &mut self.kept, self.profile, itab, stops)?,
++        };
+         let p = self.cache.write(code)?;
+         // SAFETY: body is a byte offset inside the code just written
+         let body = unsafe { p.add(body) };
+@@ -487,6 +647,8 @@
+
+     /// Forget every compiled block (the block table was rebuilt).
+     pub fn reset(&mut self) {
++        #[cfg(all(target_arch = "aarch64", target_os = "linux"))]
++        self.worker.clear();
+         self.state.clear();
+         self.cache.used = 0;
+         self.cache.cold = 0;
+@@ -807,7 +969,7 @@
+ #[cfg(target_arch = "aarch64")]
+ struct Gen<'a> {
+     a: Asm,
+-    mem: &'a JitMem,
++    mem: Window,
+     exit: Label,
+     h_read: u64,
+     h_write: u64,
+@@ -911,6 +1073,11 @@
+ }
+
+ #[cfg(target_arch = "aarch64")]
++fn ram_limit(width: u8) -> Reg {
++    match width { 4 => 11, 2 => 12, 1 => 13, _ => unreachable!() }
++}
++
++#[cfg(target_arch = "aarch64")]
+ impl Gen<'_> {
+     /// flags for a compare of w(x) with w(y): integer, or as two floats
+     fn cmp(&mut self, float: bool, x: Reg, y: Reg) {
+@@ -1117,12 +1284,21 @@
+             }
+         }
+     }
++    // The RAM geometry is fixed for the lifetime of the code cache.
++    // Keep the base and last legal offsets live across linked blocks.
++    fn ram_window(&mut self) {
++        self.a.mov32(10, self.mem.ram_base);
++        for (reg, width) in [(11, 4), (12, 2), (13, 1)] {
++            self.a.mov32(reg, self.mem.ram_len.saturating_sub(width));
++        }
++    }
+     /// Call a helper with the guest registers in memory, where it reads and sets them.
+     fn call(&mut self, f: u64) {
+         self.flush();
+         self.a.ldr_lit_x(9, f);
+         self.a.blr(9);
+         self.reload();
++        self.ram_window();
+     }
+     /// Leave with pc = imm, `count` instructions of this block done.
+     fn exit_imm(&mut self, pc: u32, count: u32) {
+@@ -1147,8 +1323,8 @@
+         self.a.bind(back);
+         self.a.mov32(9, pc);
+         self.a.str(9, CPU, off_pc());
+-        self.a.adr(10, site);
+-        self.a.str_x(10, CTX, OFF_SLOT);
++        self.a.adr(4, site);
++        self.a.str_x(4, CTX, OFF_SLOT);
+         self.a.mov(0, DONE);
+         self.a.b(self.exit);
+         self.a.cold(false);
+@@ -1164,22 +1340,22 @@
+         // (either way out: the target's body, or Rust, finds the registers in memory)
+         self.flush();
+         let back = self.a.label();
+-        self.a.mov(12, reg);
++        self.a.mov(2, reg);
+         self.a.add_imm(DONE, DONE, count);
+         if brk {
+             self.a.ldr(9, CTX, OFF_BRK);
+             self.a.cbnz(9, back);
+         }
+-        self.a.ubfx(10, 12, 1, ITAB_BITS);
+-        self.a.ldr_lit_x(11, self.itab);
+-        self.a.add_x_lsl(11, 11, 10, 4);
+-        self.a.ldr(13, 11, 0);
+-        self.a.cmp(13, 12);
++        self.a.ubfx(4, 2, 1, ITAB_BITS);
++        self.a.ldr_lit_x(3, self.itab);
++        self.a.add_x_lsl(3, 3, 4, 4);
++        self.a.ldr(1, 3, 0);
++        self.a.cmp(1, 2);
+         self.a.b_cond(AC::Ne, back);
+-        self.a.ldr_x(9, 11, 8);
++        self.a.ldr_x(9, 3, 8);
+         self.a.br(9);
+         self.a.bind(back);
+-        self.a.str(12, CPU, off_pc());
++        self.a.str(2, CPU, off_pc());
+         self.a.mov(0, DONE);
+         self.a.b(self.exit);
+     }
+@@ -1191,23 +1367,29 @@
+     /// w0 = load(width, signed) at guest address w0. Inline RAM / XIP, else the bus.
+     fn load(&mut self, w: u8, signed: bool, idx: u32) {
+         let (xip, slow, done) = (self.a.label(), self.a.label(), self.a.label());
+-        let mem = *self.mem;
++        let mem = self.mem;
+         for (base_reg, gbase, len, miss) in [(RAM, mem.ram_base, mem.ram_len, xip), (XIP, mem.xip_base, mem.xip_len, slow)] {
+             if base_reg == XIP {
+                 self.a.cold(true);
+                 self.a.bind(xip);
+             }
+             // off = addr - base; the word holding it must lie inside (as the Soc's fast paths)
+-            self.a.mov32(2, gbase);
+-            self.a.sub(3, 0, 2);
++            if base_reg == RAM { self.a.sub(3, 0, 10); }
++            else {
++                self.a.mov32(2, gbase);
++                self.a.sub(3, 0, 2);
++            }
+             if w == 2 {
+                 self.a.and_mask(3, 3, 31, 1); // a halfword is the one at addr & !1 (Soc read16)
+             }
+             // (a window shorter than the access holds none of it: every offset is at or above
+             // the 0 the length less the width then gives. `>` there let offset 0 in, to read
+             // past the window's end, or through the null base of a window that is not there)
+-            self.a.mov32(2, len.saturating_sub(w as u32));
+-            self.a.cmp(3, 2);
++            if base_reg == RAM { self.a.cmp(3, ram_limit(w)); }
++            else {
++                self.a.mov32(2, len.saturating_sub(w as u32));
++                self.a.cmp(3, 2);
++            }
+             self.a.b_cond(if len < w as u32 { AC::Hs } else { AC::Hi }, miss);
+             match (w, signed) {
+                 (4, _) => self.a.ldr_u(0, base_reg, 3),
+@@ -1237,18 +1419,15 @@
+     /// store(width) of w1 at guest address w0. Inline RAM, else the bus.
+     fn store(&mut self, w: u8, idx: u32) {
+         let (slow, done) = (self.a.label(), self.a.label());
+-        let mem = *self.mem;
++        let mem = self.mem;
+         if w == 2 {
+             self.a.tst_mask(0, 1, 0);
+             self.a.b_cond(AC::Ne, slow); // an odd halfword goes the Soc's merging way
+         }
+-        self.a.mov32(2, mem.ram_base);
+-        self.a.sub(3, 0, 2);
+-        // (RAM shorter than the access: none of it inline, as `load`)
+-        self.a.mov32(2, mem.ram_len.saturating_sub(w as u32));
+-        self.a.cmp(3, 2);
++        self.a.sub(3, 0, 10);
++        self.a.cmp(3, ram_limit(w));
+         self.a.b_cond(if mem.ram_len < w as u32 { AC::Hs } else { AC::Hi }, slow);
+-        if !mem.ram_code.is_null() {
++        if mem.watched {
+             self.a.lsr_imm(2, 3, 2);
+             self.a.ldrb_u(2, FLAGS, 2);
+             self.a.cbnz(2, slow);
+@@ -1301,8 +1480,8 @@
+         if let (true, Some(total)) = (self.stops, self.probe_copy) {
+             // a probe copy: the call in progress ends at the stop pc while it lies ahead
+             let (at_end, out) = (self.a.label(), self.a.label());
+-            self.a.mov32(10, total - rest); // (the instructions done so far)
+-            self.a.subs(9, STOPI, 10);
++            self.a.mov32(4, total - rest); // (the instructions done so far)
++            self.a.subs(9, STOPI, 4);
+             self.a.b_cond(AC::Lo, at_end);
+             self.a.str(9, CPU, off_stop_rest());
+             self.a.b(out);
+@@ -1336,14 +1515,14 @@
+         self.a.cold(true);
+         self.a.bind(check);
+         for r in 0..16u8 {
+-            self.peek_reg(10, r);
+-            self.a.ldr(11, CPU, off_probe(r as u32));
+-            self.a.cmp(10, 11);
++            self.peek_reg(4, r);
++            self.a.ldr(3, CPU, off_probe(r as u32));
++            self.a.cmp(4, 3);
+             self.a.b_cond(AC::Ne, on);
+         }
+-        self.a.ldr(10, CPU, off_sp());
+-        self.a.ldr(11, CPU, off_probe(16));
+-        self.a.cmp(10, 11);
++        self.a.ldr(4, CPU, off_sp());
++        self.a.ldr(3, CPU, off_probe(16));
++        self.a.cmp(4, 3);
+         self.a.b_cond(AC::Ne, on);
+         self.a.b(out);
+         self.a.bind(on);
+@@ -1818,25 +1997,81 @@
+             g.a.mov32(2, !(mask << p)); g.a.and(1, 1, 2); g.a.orr(0, 0, 1);
+             g.st_reg(0, d);
+         }
+-        Fast::PushRets { n } => {
+-            let (top, bot) = ((n as i32).max(3), (n as i32).min(4));
+-            for r in std::iter::once(-1).chain((bot..=top).rev()) {
+-                g.a.ldr(0, CPU, off_sp()); g.a.sub_imm(0, 0, 4);
+-                g.a.str(0, CPU, off_sp());
+-                if r < 0 { g.a.ldr(1, CPU, off_rets()); } else { g.ld_reg(1, r as u8); }
+-                g.store(4, idx);
+-            }
+-            bus_used = true;
+-        }
+-        Fast::PopPc { n } => {
+-            let (top, bot) = ((n as i32).max(3), (n as i32).min(4));
+-            for r in bot..=top {
+-                g.a.ldr(0, CPU, off_sp()); g.load(4, false, idx); g.st_reg(0, r as u8);
+-                g.a.ldr(0, CPU, off_sp()); g.a.add_imm(0, 0, 4); g.a.str(0, CPU, off_sp());
+-            }
+-            g.a.ldr(0, CPU, off_sp()); g.load(4, false, idx); g.a.mov(KEEP, 0);
+-            g.a.ldr(0, CPU, off_sp()); g.a.add_imm(0, 0, 4); g.a.str(0, CPU, off_sp());
+-            g.ind_brk(KEEP, count, true);
++        Fast::PushRets { n } | Fast::PopPc { n } => {
++            // A DSP call saves a contiguous window followed by the return
++            // address. Validate the complete frame before touching any word.
++            let push = matches!(fast, Fast::PushRets { .. });
++            let (bot, top) = (n.min(4), n.max(3));
++            let words = (top - bot) as u32 + 2;
++            let bytes = words * 4;
++            let (slow, done) = (g.a.label(), g.a.label());
++            if !push {
++                g.flush();
++                g.rc = RegCache::default();
++            }
++            g.a.ldr(0, CPU, off_sp());
++            if push { g.a.sub_imm(0, 0, bytes); }
++            g.a.sub(3, 0, 10);
++            if let Some(max) = g.mem.ram_len.checked_sub(bytes) {
++                g.cmp_imm(3, max);
++                g.a.b_cond(AC::Hi, slow);
++            } else {
++                g.a.b(slow);
++            }
++            if push && g.mem.watched {
++                // One byte per watched word. Never read past the flag array,
++                // even for the last valid stack position.
++                g.a.lsr_imm(2, 3, 2);
++                g.a.add_x(2, FLAGS, 2);
++                let mut i = 0;
++                while i + 8 <= words {
++                    g.a.ldr_x(1, 2, i);
++                    g.a.cbnz_x(1, slow);
++                    i += 8;
++                }
++                if i + 4 <= words {
++                    g.a.ldr(1, 2, i);
++                    g.a.cbnz(1, slow);
++                    i += 4;
++                }
++                while i < words {
++                    g.a.mov32(1, i);
++                    g.a.ldrb_u(1, 2, 1);
++                    g.a.cbnz(1, slow);
++                    i += 1;
++                }
++            }
++            g.a.add_x(3, RAM, 3);
++            if push {
++                g.a.ldr(1, CPU, off_rets());
++                g.a.str(1, 3, bytes - 4);
++                for r in (bot..=top).rev() {
++                    g.peek_reg(1, r);
++                    g.a.str(1, 3, 4 * (r - bot) as u32);
++                }
++            } else {
++                for r in bot..=top {
++                    g.a.ldr(1, 3, 4 * (r - bot) as u32);
++                    g.a.str(1, CPU, off_reg(r));
++                }
++                g.a.ldr(KEEP, 3, bytes - 4);
++                g.a.add_imm(0, 0, bytes);
++            }
++            g.a.str(0, CPU, off_sp());
++            g.a.cold(true);
++            g.a.bind(slow);
++            let p = g.kept.op(fast);
++            g.a.mov_x(0, CTX);
++            g.a.ldr_lit_x(1, p as u64);
++            g.idx_w2(idx);
++            g.a.mov32(3, next_pc);
++            g.call(op_helper::<B>(&fast, profile));
++            if !push { g.a.mov(KEEP, 0); }
++            g.a.b(done);
++            g.a.cold(false);
++            g.a.bind(done);
++            if push { bus_used = true; }
++            else { g.ind_brk(KEEP, count, true); }
+         }
+         Fast::PopRets => {
+             g.a.ldr(0, CPU, off_sp()); g.load(4, false, idx);
+@@ -2072,7 +2307,29 @@
+     // instructions so far (a swapped pair is two)
+     let mut ins = 0u32;
+     let mut previous_glued = false;
+-    for op in ops {
++    let mut iter = ops.iter().peekable();
++    while let Some(op) = iter.next() {
++        // Integer DSP taps use wrapping 32-bit arithmetic. The add must
++        // replace the product, and its other input must be the old value
++        // of a different register. Preserve both instruction boundaries
++        // for probe copies and leave all paired operations alone.
++        if !probe && !previous_glued && !op.pair_head && !op.glue {
++            if let (Fast::Alu2 { d, b, op: Op::Mul }, Some(next)) = (op.fast, iter.peek()) {
++                if let Fast::Alu2 { d: dst, b: acc, op: Op::Add } = next.fast {
++                    if dst == d && acc != d && !next.pair_head && !next.glue {
++                        let x = g.read_reg(d);
++                        let y = g.read_reg(b);
++                        let z = g.read_reg(acc);
++                        let out = g.write_reg(d);
++                        g.a.madd(out, x, y, z);
++                        pc += op.len as u32 + next.len as u32;
++                        ins += 2;
++                        iter.next();
++                        continue;
++                    }
++                }
++            }
++        }
+         if probe && ins > 0 && !previous_glued {
+             g.probe_point(pc, ins);
+         }
+@@ -2144,6 +2401,21 @@
+ #[cfg(target_arch = "aarch64")]
+ #[allow(clippy::too_many_arguments, clippy::vec_box)]
+ fn compile<B: Bus>(ops: &[crate::BOp], swaps: &[(Fast, Fast, u8)], then: &[crate::BOp], pc0: u32, mem: &JitMem, guards: &mut Vec<Box<RamGuard>>, kept: &mut Kept, profile: bool, itab: u64, stops: Option<bool>) -> Option<(Asm, usize)> {
++    let guard = if !(0x0200_0000..0x0400_0000).contains(&pc0) {
++        let off = pc0.wrapping_sub(mem.ram_base) as usize;
++        let len = ops.iter().chain(then).map(|op| op.len as usize).sum::<usize>() + 6;
++        let len = len.min((mem.ram_len as usize).checked_sub(off)?);
++        // SAFETY: jit_mem provides a live RAM allocation, and the range is checked above.
++        let bytes = unsafe { std::slice::from_raw_parts(mem.ram.add(off), len) }.into();
++        guards.push(Box::new(RamGuard::new(pc0, bytes)));
++        Some(guards.last_mut().unwrap().as_mut() as *mut RamGuard as u64)
++    } else { None };
++    emit_block::<B>(ops, swaps, then, pc0, mem.into(), guard, kept, profile, itab, stops)
++}
++
++#[cfg(target_arch = "aarch64")]
++#[allow(clippy::too_many_arguments)]
++fn emit_block<B: Bus>(ops: &[crate::BOp], swaps: &[(Fast, Fast, u8)], then: &[crate::BOp], pc0: u32, mem: Window, guard: Option<u64>, kept: &mut Kept, profile: bool, itab: u64, stops: Option<bool>) -> Option<(Asm, usize)> {
+     for o in [std::mem::offset_of!(Cpu, flags) as u32, off_reg(15), off_sp(), off_rets(), off_pc(), off_hold(), off_stop_pc(), off_stop_io(), off_stop_rest(), off_probe(16)] {
+         if o >= 16384 {
+             return None;
+@@ -2187,6 +2459,7 @@
+     g.a.mov(LIMIT, 4);
+     g.a.mov_x(FLAGS, 5);
+     g.a.movz(DONE, 0, 0);
++    g.ram_window();
+     let body = g.a.here();
+     if probe_ok {
+         g.a.movz(STOPI, 0, 0);
+@@ -2204,7 +2477,7 @@
+         if whole {
+             let bytes: u32 = ops.iter().map(|o| o.len as u32).sum();
+             let (compare, on) = (g.a.label(), g.a.label());
+-            g.a.mov32(10, pc0);
++            g.a.mov32(4, pc0);
+             // back at the stop pc, this block's start: the runner's own test, made here, as
+             // jit_wasm.rs does. The registers and sp as when its probe began is polling with
+             // nothing to do: leave (the runner stops the core). Else the lap goes on: the
+@@ -2212,19 +2485,19 @@
+             // every 7 instructions). The registers are all in memory at a block's entry.
+             // Most chained blocks do not start at the probe PC. Keep the
+             // full register comparison out of their instruction cache lines.
+-            g.a.subs(9, 9, 10);
++            g.a.subs(9, 9, 4);
+             g.a.b_cond(AC::Eq, compare);
+             g.a.cold(true);
+             g.a.bind(compare);
+             for r in 0..16u8 {
+-                g.a.ldr(10, CPU, off_reg(r));
+-                g.a.ldr(11, CPU, off_probe(r as u32));
+-                g.a.cmp(10, 11);
++                g.a.ldr(4, CPU, off_reg(r));
++                g.a.ldr(3, CPU, off_probe(r as u32));
++                g.a.cmp(4, 3);
+                 g.a.b_cond(AC::Ne, on);
+             }
+-            g.a.ldr(10, CPU, off_sp());
+-            g.a.ldr(11, CPU, off_probe(16));
+-            g.a.cmp(10, 11);
++            g.a.ldr(4, CPU, off_sp());
++            g.a.ldr(3, CPU, off_probe(16));
++            g.a.cmp(4, 3);
+             g.a.b_cond(AC::Ne, on);
+             g.a.b(stop);
+             // the stop pc inside the block, past its start: leave before it, or, where the
+@@ -2260,20 +2533,13 @@
+         g.a.cold(false);
+     }
+
+-    if !(0x0200_0000..0x0400_0000).contains(&pc0) {
+-        let off = pc0.wrapping_sub(mem.ram_base) as usize;
+-        let len = ops.iter().chain(then).map(|op| op.len as usize).sum::<usize>() + 6;
+-        let len = len.min((mem.ram_len as usize).checked_sub(off)?);
+-        // SAFETY: jit_mem provides a live RAM allocation, and the range is checked above.
+-        let bytes = unsafe { std::slice::from_raw_parts(mem.ram.add(off), len) }.into();
+-        guards.push(Box::new(RamGuard::new(pc0, bytes)));
+-        let guard = guards.last_mut().unwrap().as_mut() as *mut RamGuard as u64;
++    if let Some(guard) = guard {
+         let valid = g.a.label();
+         // no code word written since the snapshot was last found current: no call
+         g.a.ldr_x(9, CTX, OFF_VER);
+         g.a.ldr_lit_x(1, guard);
+-        g.a.ldr_x(10, 1, 0);
+-        g.a.cmp_x(9, 10);
++        g.a.ldr_x(4, 1, 0);
++        g.a.cmp_x(9, 4);
+         let recheck = g.a.label();
+         g.a.b_cond(AC::Ne, recheck);
+         g.a.cold(true);
+@@ -2303,8 +2569,8 @@
+         for (i, op) in ops.iter().enumerate() {
+             if i > 0 && !ops[i - 1].glue {
+                 let next = g.a.label();
+-                g.a.mov32(10, q);
+-                g.a.cmp(9, 10);
++                g.a.mov32(4, q);
++                g.a.cmp(9, 4);
+                 g.a.b_cond(AC::Ne, next);
+                 g.a.movz(STOPI, offset, 0);
+                 g.a.b(start);
+@@ -2392,6 +2658,56 @@
+         for _ in 0..HOT { j.entry::<Memory>(id, ops, &[], None, pc, mem, true, false); }
+         j.entry::<Memory>(id, ops, &[], None, pc, mem, true, false).unwrap().code
+     }
++    #[cfg(target_arch = "aarch64")]
++    #[test]
++    fn dsp_mac_keeps_aliases_and_instruction_count() {
++        let mut bus = Memory::new();
++        let mem = bus.jit_mem().unwrap();
++        let mut jit = Jit::new(false).unwrap();
++        for (id, (b, acc)) in [(1, 2), (0, 2), (1, 1), (1, 0)].into_iter().enumerate() {
++            let mut cpu = Cpu::new(0);
++            cpu.regs[..3].copy_from_slice(&[0xffff_fffd, 0x6000_0011, 0x7000_0001]);
++            let mul = cpu.regs[0].wrapping_mul(cpu.regs[b as usize]);
++            let add = if acc == 0 { mul } else { cpu.regs[acc as usize] };
++            let ops = [op(Fast::Alu2 { d: 0, b, op: Op::Mul }),
++                       op(Fast::Alu2 { d: 0, b: acc, op: Op::Add })];
++            let code = hot(&mut jit, id, 0, &ops, &mem);
++            assert_eq!(unsafe { run(code, &mut cpu, &mut bus, &mem, 0, 2, false) }.0, 2);
++            assert_eq!(cpu.regs[0], mul.wrapping_add(add));
++            assert_eq!(cpu.pc, 4);
++        }
++    }
++
++    #[cfg(target_arch = "aarch64")]
++    #[test]
++    fn dsp_frame_round_trip_and_watched_last_word() {
++        for n in 0u8..16 {
++            for watched in [false, true] {
++                let mut bus = Memory::new();
++                bus.paths(Paths::Inline);
++                bus.flags[63] = watched as u8;
++                let mem = bus.jit_mem().unwrap();
++                let mut jit = Jit::new(false).unwrap();
++                let mut cpu = Cpu::new(0);
++                cpu.sp = 256;
++                cpu.rets = 0x1234;
++                cpu.regs = std::array::from_fn(|i| 0xfeed0000 + i as u32);
++                let values = cpu.regs;
++                let push = hot(&mut jit, 0, 0, &[op(Fast::PushRets { n })], &mem);
++                let pop = hot(&mut jit, 1, 2, &[op(Fast::PopPc { n })], &mem);
++                assert_eq!(unsafe { run(push, &mut cpu, &mut bus, &mem, 0, 1, false) }.0, 1);
++                let range = n.min(4) as usize..=n.max(3) as usize;
++                assert_eq!(cpu.sp, 256 - 4 * (range.clone().count() as u32 + 1));
++                assert_eq!(bus.version > 0, watched);
++                cpu.regs.fill(0);
++                assert_eq!(unsafe { run(pop, &mut cpu, &mut bus, &mem, 0, 1, false) }.0, 1);
++                assert_eq!(cpu.pc, cpu.rets);
++                assert_eq!(cpu.sp, 256);
++                assert_eq!(cpu.regs[range.clone()], values[range]);
++            }
++        }
++    }
++
+     /// A dropped cache gives its mapping back: far more of them than would fit were they kept
+     /// (Windows commits each one's 64 MB), and where the system can tell, the range is mapped no
+     /// more (msync fails on one that is not; a range another thread's mapping took at once says
+--- a/fm1-core/src/jit_a64.rs
++++ b/fm1-core/src/jit_a64.rs
+@@ -211,6 +211,9 @@
+     pub fn lsrv(&mut self, rd: Reg, rn: Reg, rm: Reg) { self.e(0x1ac0_2400 | rm << 16 | rn << 5 | rd); }
+     pub fn asrv(&mut self, rd: Reg, rn: Reg, rm: Reg) { self.e(0x1ac0_2800 | rm << 16 | rn << 5 | rd); }
+     pub fn lsrv_x(&mut self, rd: Reg, rn: Reg, rm: Reg) { self.e(0x9ac0_2400 | rm << 16 | rn << 5 | rd); }
++    pub fn madd(&mut self, rd: Reg, rn: Reg, rm: Reg, ra: Reg) {
++        self.e(0x1b00_0000 | rm << 16 | ra << 10 | rn << 5 | rd);
++    }
+     pub fn mul(&mut self, rd: Reg, rn: Reg, rm: Reg) { self.e(0x1b00_7c00 | rm << 16 | rn << 5 | rd); }
+     pub fn umull(&mut self, rd: Reg, rn: Reg, rm: Reg) { self.e(0x9ba0_7c00 | rm << 16 | rn << 5 | rd); }
+     pub fn smull(&mut self, rd: Reg, rn: Reg, rm: Reg) { self.e(0x9b20_7c00 | rm << 16 | rn << 5 | rd); }
