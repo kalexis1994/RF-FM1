@@ -64,8 +64,9 @@ py -3 tools/latency.py --block 480 --notes 6 --stress 15
 ## Measuring
 
 Wait for Ready. The producer discards 4.3 seconds of emulated startup
-audio, including a chord and pitch bend to compile those paths before
-the first real note. Changing the clock restarts Felucca. Save or release
+audio. Only built-in Felucca receives a test chord and pitch bend during
+startup to compile those paths before the first real note. External
+firmware starts without test notes. Changing the clock restarts the firmware. Save or release
 notes before changing it. All MIDI channels map to part one.
 
 The audio callback copies stereo frames from a bounded queue. It wakes

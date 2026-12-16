@@ -3,120 +3,184 @@
   <head>
     <meta charset="utf-8" />
     <meta name="viewport" content="width=device-width,initial-scale=1" />
-    <title>RF-FM1 · Felucca</title>
+    <title>RF-FM1</title>
     <link rel="stylesheet" href="panel.css" />
     <script defer src="panel.js"></script>
   </head>
   <body>
     <main id="instrument">
-      <header>
-        <div class="brand">
-          <svg
-            width="44"
-            height="28"
-            aria-hidden="true"
-            viewBox="0 0 44 28"
-            fill="none"
-            stroke="currentColor"
-            stroke-width="3.4"
-          >
-            <path d="M0 14h6L11 4l8 20 7-20 7 20 5-10h6" />
-          </svg>
-          <h1>RF-FM1</h1>
-          <span class="caption">Digital<br />synthesizer</span>
-        </div>
-        <div class="firmware">
-          <i id="light"></i><span>Felucca <b>1.8.5</b></span
-          ><span id="status" role="status">Connecting</span>
-        </div>
-        <div class="headtools">
-          <div class="meter" aria-label="Stereo output level">
-            <span>L</span>
-            <div><i id="left"></i></div>
-            <span>R</span>
-            <div><i id="right"></i></div>
-          </div>
-          <button
-            id="expand"
-            class="tool"
-            aria-pressed="false"
-            title="Toggle emulator layout"
-          >
-            <svg
-              viewBox="0 0 20 20"
-              width="17"
-              height="17"
-              fill="none"
-              stroke="currentColor"
-              stroke-width="1.6"
-            >
-              <path d="M7 3H3v4m10-4h4v4M3 13v4h4m6 0h4v-4" />
-            </svg>
-            <span>Large LCD</span>
-          </button>
-          <button id="settings" class="tool" aria-haspopup="dialog">
-            <svg
-              viewBox="0 0 20 20"
-              width="17"
-              height="17"
-              fill="none"
-              stroke="currentColor"
-              stroke-width="1.6"
-            >
-              <path d="M2 6h5m4 0h7M2 14h9m4 0h3" />
-              <circle cx="9" cy="6" r="2.2" />
-              <circle cx="13" cy="14" r="2.2" />
-            </svg>
-            Engine
-          </button>
-        </div>
-      </header>
       <div id="notice" role="alert" hidden>
         <span id="problem"></span><button id="retry">Reconnect</button>
       </div>
       <div class="hardware">
-        <section id="deck" aria-label="Hardware panel">
-          <section class="left controls" aria-label="Voice controls">
-            <div id="voice" class="dials"></div>
-            <div id="octaves" class="bank"></div>
-          </section>
-          <div
-            class="display"
-            role="button"
-            tabindex="0"
-            title="Switch LCD size"
-            aria-label="Toggle large display"
-            aria-pressed="false"
-          >
-            <div class="glass">
-              <canvas
-                width="240"
-                height="240"
-                aria-label="Live 240 by 240 FM-1 display"
-                id="lcd"
-              ></canvas>
-              <div id="cover">Starting firmware</div>
-            </div>
+        <header>
+          <div class="brand">
+            <svg
+              width="44"
+              height="28"
+              aria-hidden="true"
+              viewBox="0 0 44 28"
+              fill="none"
+              stroke="currentColor"
+              stroke-width="3.4"
+            >
+              <path d="M0 14h6L11 4l8 20 7-20 7 20 5-10h6" />
+            </svg>
+            <h1>RF-FM1</h1>
+            <span class="caption">Rackforge Instruments</span>
           </div>
-          <section class="right controls" aria-label="Edit and transport">
-            <div id="macros" class="dials"></div>
-            <div id="switches" class="bank"></div>
+          <button id="choose" aria-haspopup="dialog" disabled>
+            <span class="firmware">
+              <span class="legend">Firmware</span>
+              <span id="current">Felucca 1.8.5</span>
+            </span>
+            <i id="light" aria-hidden="true"></i>
+            <span id="status" role="status">Connecting</span>
+            <svg viewBox="0 0 12 8" width="10" height="7" aria-hidden="true">
+              <path
+                d="m1 1 5 5 5-5"
+                stroke="currentColor"
+                stroke-width="1.6"
+                fill="none"
+              />
+            </svg>
+          </button>
+          <div class="headtools">
+            <button
+              id="expand"
+              class="tool"
+              aria-pressed="false"
+              aria-label="Large LCD"
+              title="Toggle LCD size"
+            >
+              <svg
+                viewBox="0 0 20 20"
+                width="17"
+                height="17"
+                fill="none"
+                stroke="currentColor"
+                stroke-width="1.6"
+              >
+                <path d="M7 3H3v4m10-4h4v4M3 13v4h4m6 0h4v-4" />
+              </svg>
+              <span>Large LCD</span>
+            </button>
+            <button
+              id="settings"
+              aria-label="Audio engine"
+              class="tool"
+              aria-haspopup="dialog"
+            >
+              <svg
+                viewBox="0 0 20 20"
+                width="17"
+                height="17"
+                fill="none"
+                stroke="currentColor"
+                stroke-width="1.6"
+              >
+                <path d="M2 6h5m4 0h7M2 14h9m4 0h3" />
+                <circle cx="9" cy="6" r="2.2" />
+                <circle cx="13" cy="14" r="2.2" />
+              </svg>
+              <span>Engine</span>
+            </button>
+          </div>
+        </header>
+        <div class="panel">
+          <section id="deck" aria-label="Hardware panel">
+            <section class="left controls" aria-label="Voice controls">
+              <div id="voice" class="dials"></div>
+              <div id="octaves" class="bank"></div>
+            </section>
+            <div
+              class="display"
+              role="button"
+              tabindex="0"
+              title="Switch LCD size"
+              aria-label="Toggle large display"
+              aria-pressed="false"
+            >
+              <div class="glass">
+                <canvas
+                  width="240"
+                  height="240"
+                  aria-label="Live 240 by 240 FM-1 display"
+                  id="lcd"
+                ></canvas>
+                <div id="cover" role="status">
+                  <i class="spinner" aria-hidden="true"></i>
+                  <span id="bootLabel">Starting</span>
+                  <strong id="bootName">Felucca 1.8.5</strong>
+                  <progress
+                    id="bootProgress"
+                    value="0"
+                    max="100"
+                    aria-label="Firmware startup"
+                  ></progress>
+                </div>
+              </div>
+            </div>
+            <section class="right controls" aria-label="Edit and transport">
+              <div id="macros" class="dials"></div>
+              <div id="switches" class="bank"></div>
+            </section>
           </section>
-        </section>
-        <section id="keys" aria-label="F3 to G5 keyboard"></section>
+          <section id="keys" aria-label="F3 to G5 keyboard"></section>
+        </div>
       </div>
-      <footer>
-        <span class="device" id="device">Waiting for audio</span>
-        <button id="onset" title="Open performance counters">
-          MIDI onset <b id="latency">—</b>
-        </button>
-      </footer>
     </main>
+    <dialog id="library" aria-labelledby="libraryTitle">
+      <div class="title">
+        <h2 id="libraryTitle">Firmware library <small id="total"></small></h2>
+        <button id="closeLibrary" aria-label="Close">×</button>
+      </div>
+      <div class="line">
+        <input
+          type="search"
+          id="filter"
+          aria-label="Search firmware"
+          placeholder="Search firmware or author"
+          autocomplete="off"
+        />
+        <button class="tool" id="addFiles">+ Add files</button>
+      </div>
+      <section id="choices" aria-label="Available firmware"></section>
+      <p id="empty" hidden>No matching firmware.</p>
+      <div class="credit">
+        Installs ·
+        <a href="https://thefirmwarehub.com/" target="_blank" rel="noopener"
+          >The Firmware Hub</a
+        >
+        · 16 Dec 2026 ·
+        <a
+          href="https://creativecommons.org/licenses/by/4.0/"
+          target="_blank"
+          rel="noopener"
+          >CC BY 4.0</a
+        >
+      </div>
+      <p class="fwWarning">
+        Load trusted .fwsc files only. Switching stops notes and clears unsaved
+        edits.
+      </p>
+      <p role="alert" id="fwError" hidden></p>
+      <div class="line actions">
+        <span id="fwDetail"></span
+        ><button id="loadFirmware" class="tool" disabled>Load</button>
+      </div>
+    </dialog>
     <dialog id="engine">
       <form method="dialog" class="title">
         <h2>Audio engine</h2>
         <button aria-label="Close">×</button>
       </form>
+      <div class="line">
+        <strong id="configName">Felucca 1.8.5</strong
+        ><button id="configFirmware" class="tool" aria-haspopup="dialog">
+          Firmware library
+        </button>
+      </div>
       <div class="line">
         <label for="lead">Audio buffer</label><output id="buffer">—</output>
       </div>
@@ -127,12 +191,15 @@
         ><select id="clock" disabled></select>
       </div>
       <p>
-        Changing the clock restarts Felucca and clears unsaved edits. A lower
-        clock can change the sound.
+        Changing the clock restarts the firmware and clears unsaved edits. A
+        lower clock can change the sound.
       </p>
       <div class="line">
-        <strong>Performance</strong
-        ><button class="tool" id="clear">Reset counters</button>
+        <div>
+          <strong>Performance</strong
+          ><small id="device">Waiting for audio</small>
+        </div>
+        <button class="tool" id="clear">Reset counters</button>
       </div>
       <dl>
         <div>
@@ -144,7 +211,7 @@
           <dd id="count">0</dd>
         </div>
         <div>
-          <dt>Last onset</dt>
+          <dt>MIDI onset</dt>
           <dd id="last">—</dd>
         </div>
         <div>
@@ -169,7 +236,7 @@
         ><button id="restart" class="tool" disabled>Restart firmware</button>
       </div>
       <form method="dialog" class="confirm" hidden id="confirm">
-        <strong>Restart Felucca?</strong>
+        <strong>Restart firmware?</strong>
         <p>Held notes and unsaved edits will be lost.</p>
         <div class="line">
           <button type="button" class="tool" id="cancel">Cancel</button

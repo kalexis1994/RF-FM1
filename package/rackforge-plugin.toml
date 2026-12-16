@@ -1,8 +1,10 @@
-schema_version = 1
+schema_version = 3
 id = "org.rackforge.rffm1"
 name = "RF-FM1"
+short_name = "RF-FM1"
+description = "Play FM-1 firmware with MIDI, a live display and assignable controls. Switch between the included Felucca and your own firmware library."
 vendor = "RackForge"
-version = "0.2.2"
+version = "0.3.3"
 kind = "instrument"
 state_version = 1
 config_mode = true
@@ -11,6 +13,13 @@ capabilities = ["audio_output", "midi_input", "presets", "state"]
 [api]
 major = 1
 minor = 9
+
+[branding]
+icon = "branding/icon.png"
+banner = "branding/banner.png"
+splash = "branding/splash.png"
+background_color = "#0B111B"
+accent_color = "#65E7D7"
 
 [binaries]
 windows-x86_64 = "lib/rf_fm1_plugin.dll"
@@ -21,6 +30,13 @@ name = "Felucca 1.8.5"
 kind = "file"
 required = true
 package_path = "firmware/felucca-1.8.5.fwsc"
+
+[[resources]]
+id = "firmware"
+name = "FM-1 firmware (.fwsc)"
+kind = "file"
+required = false
+data_path = "firmware/active.fwsc"
 
 [web_ui]
 api_version = 1

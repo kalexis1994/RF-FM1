@@ -1,4 +1,4 @@
-# RF-FM1 0.2.2 on Windows
+# RF-FM1 0.3.3 on Windows
 
 Close the older Desktop and open **Start RF-FM1.cmd** from this directory's
 parent. The launcher runs `dist/rackforge.exe` with the isolated library
@@ -6,15 +6,59 @@ in `target/audition`. Repeated builds replace `dist/RF-FM1.rfplugin`
 and preserve session settings. The installed copy of RackForge
 and its normal plugin store are independent of the audition.
 
-Version 0.2.2 includes Felucca. Earlier packages required an external file
+Version 0.3.3 includes Felucca. Earlier packages required an external file
 that could disappear when uninstalling the plugin. To check discovery and
 preset loading without external firmware without starting the audio engine,
 run ./tools/check-core.ps1 -InstallOnly after preparing the audition.
 
+## Firmware library
+
+Open PLAY and click the firmware selector on the top of the chassis. Use **Add files**
+to select one or more trusted .fwsc packages (up to 4 MiB each) in Desktop.
+Search by name or author, select a row and click **Load**. The progress
+indicator follows startup. Switching stops notes and discards unsaved edits.
+Wait for Ready before playing. Select Felucca and click **Restore** to return
+to the bundled version.
+
+X0X 1.3.1 can start with an empty 909 pattern. Press the first white key
+on the panel to add a kick on step one, then press PLAY. A 36 ms buffer
+worked for the short Windows sequencer test.
+
+The library remembers references to local files. Keep the originals in place.
+RackForge copies the active selection to the plugin's data directory under
+`firmware/active.fwsc`. One firmware runs per instance. Restoring the built-in
+version clears that copy and keeps the library. An unreadable or invalid
+active file at startup falls back to Felucca.
+
+To reproduce the Windows audition library, build the matching Desktop, close
+it and run the following in PowerShell 7 from the repository root.
+
+~~~powershell
+./tools/audition.ps1 -PrepareOnly
+./tools/setup-library.ps1
+~~~
+
+The second command downloads eleven releases from their authors into
+`firmware/community`, checks SHA-256 against the pinned catalog, boots each
+one without audio devices and registers it in the isolated audition library.
+A different library can import those files together with **Add files**.
+Only Felucca is distributed in the plugin. The extra files remain local.
+
+The shortlist in `package/web/community.json` is adapted from
+[The Firmware Hub](https://thefirmwarehub.com/catalog.json)
+([CC BY 4.0](https://creativecommons.org/licenses/by/4.0/)), ranked by FM-1
+installations on 16 December 2026. Each entry credits the firmware author.
+The catalog license applies to the metadata. Check the authors' terms for
+the individual releases.
+
 ## Play
 
-- Wait for Ready. Click the LCD or Large LCD to switch layouts without
-  rebooting. The choice is local to the current browser session.
+- Wait for the green light. Tap the LCD or the button with four corners
+  on the chassis to switch layouts without rebooting. The slider icon opens
+  Engine. On narrow screens the icons stay visible without their labels.
+  The layout choice is local to the current browser session.
+- The selector, display button and Engine each have at least a 48 × 48 CSS
+  pixel touch target. RackForge displays the stereo output levels.
 - Drag any of the 8 knobs vertically or scroll over one to turn it.
   The Master knob is absolute. The other 7 are relative encoders. Their
   step counts describe movement. Read parameter values on the LCD.
@@ -30,12 +74,13 @@ run ./tools/check-core.ps1 -InstallOnly after preparing the audition.
   Restart and clock changes reset the firmware. The Save switch affects
   emulated flash for this session only. The plugin state stores buffer,
   virtual clock, master and velocity. It does not save a firmware dump.
-- For MIDI onset, use isolated notes from a MIDI keyboard. The built-in
+- Engine shows sample rate, block size and MIDI onset under Performance.
+  For MIDI onset, use isolated notes from a MIDI keyboard. The built-in
   pads operate the emulated key matrix directly and bypass MIDI.
 
 The hardware layout follows the [FM-1 front view](https://m.media-amazon.com/images/I/71fgwUHLJKL._AC_SL1500_.jpg).
 The large display follows [fm1-emu's flat panel](https://github.com/joakimeriksson/fm1-emu/blob/59842cab93571ad73a763165e5e730c0c946f928/crates/fm1-live/src/panel.rs).
-Both render the active Felucca LCD. No static screen or product photo is
+Both render the active firmware's LCD. No static screen or product photo is
 included in the package.
 
 ## Core integration
@@ -50,7 +95,7 @@ changes. Other plugins omit panel_base64. An older host can handle the
 parameters but cannot display the live LCD.
 
 Frames have a 49-byte header. Version 1, encoding (0 raw, 1 run length),
-41 LED bytes, two peak bytes and a little-endian u32 key mask precede
+41 LED bytes, two reserved bytes and a little-endian u32 key mask precede
 240 x 240 RGB565 pixels. Runs store a u16 count then a u16 pixel. The
 worker uses raw format for noisy screens. Each packet fits in 128 KiB.
 Display publication is nonblocking and the plugin joins the worker before
@@ -65,6 +110,8 @@ the host releases the callback context.
 | 55–68 | Decrement and increment pairs for encoders 0–6 |
 | 69 | Restart firmware |
 | 70–76 | MIDI link positions for Select, Algorithm, Knob 1–4 and Presets |
+| 77 | Startup progress from 0 to 100 percent |
+| 78 | Firmware indicator, 0 for factory, 1 for fallback, otherwise a 32-bit SHA-256 prefix |
 
 Each mapped encoder starts at 64 and accepts 0–127. Changes generate
 relative turns from the previous controller position. The position is a
@@ -75,6 +122,27 @@ controls. Parameter 13 remains available for older saved states.
 Contacts are triggers. A bounded queue carries them to the worker,
 including mapped events from a process block. Short taps stay down for
 at least 40 ms of rendered time so a scan can see them.
+
+## Branding
+
+The schema 3 manifest references three static PNGs in
+`package/branding`. They ship with the plugin and do not require a browser
+during the build. To refresh them after a panel change, install Playwright
+Core as described below and run `node tools/render-branding.cjs` from the
+repository root. Set `EDGE_PATH` to override the browser executable.
+
+The offline renderer reuses the panel, its lighting, the wordmark and the
+Rackforge Instruments signature. Its export-only stylesheet is
+`tools/branding.css`. The LCD shows a phase-modulated wave for the artwork.
+RackForge adds the live loading indicator over the splash.
+
+## Case geometry
+
+The shell uses a single circular corner radius per layout, measured against
+the instrument width. Both face layers subtract the bevel width to keep the
+same arc centers. A fixed overhead view exposes the front and right walls.
+The view vector is independent of lighting, so moving the light changes
+the highlight and cast shadow while the case keeps its silhouette.
 
 ## Panel lighting
 

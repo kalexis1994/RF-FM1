@@ -98,7 +98,7 @@ try:
     mapped(35, 1)  # C4 on the physical matrix
     peak = render(35)
     if args.snapshot:
-        args.snapshot.with_suffix('.playing.bin').write_bytes(max(received, key=lambda frame: frame[43]))
+        args.snapshot.with_suffix('.playing.bin').write_bytes(received[-1])
     mapped(35, 0)
     render(250)
     tail = render(10)

@@ -24,6 +24,7 @@ struct Shared {
     master: AtomicU32,
     misses: AtomicU32,
     ready: AtomicU32,
+    progress: AtomicU32,
     failed: AtomicBool,
 }
 struct Message {
@@ -57,6 +58,7 @@ impl Resampler {
 
 fn worker(
     fw: &[u8],
+    factory: bool,
     rate: u32,
     shared: &Shared,
     mut events: Consumer<Message>,
@@ -89,7 +91,7 @@ fn worker(
                 if shared.epoch.load(Acquire) != request {
                     continue 'render;
                 }
-                if i == 160 || i == 184 {
+                if factory && (i == 160 || i == 184) {
                     let status = if i == 160 { 0x90 } else { 0x80 };
                     for key in [48, 52, 55, 60] {
                         ensure!(next.send_midi(&[status, key, 96]), "warmup MIDI overflow");
@@ -100,6 +102,9 @@ fn worker(
                     );
                 }
                 next.render(&mut discard)?;
+                if i % 5 == 0 {
+                    shared.progress.store(1 + i * 98 / 430, Relaxed);
+                }
             }
             next.render(&mut resampler.pair)?;
             resampler.phase = 0;
@@ -112,6 +117,7 @@ fn worker(
         let fill = MAX_QUEUE - audio.slots();
         let need = shared.target.load(Acquire).saturating_sub(fill);
         if need == 0 {
+            shared.progress.store(100, Relaxed);
             shared.ready.store(epoch, Release);
             // A token sent before park() is retained. No polling timer on
             // the producer, including when the host suspends this instrument.
@@ -152,9 +158,6 @@ fn worker(
         let mut batch = [(epoch, [0.; 2]); BURST];
         for (_, dst) in &mut batch[..n] {
             *dst = resampler.next(machine)?;
-            if panel.sink.is_some() {
-                panel.observe(*dst);
-            }
         }
         let (_, remainder) = audio.push_partial_slice(&batch[..n]);
         ensure!(remainder.is_empty(), "audio queue overflow");
@@ -215,6 +218,7 @@ pub struct Stream {
 impl Stream {
     pub fn start(
         fw: Arc<[u8]>,
+        factory: bool,
         rate: u32,
         lead: u8,
         mhz: u32,
@@ -229,6 +233,7 @@ impl Stream {
             misses: AtomicU32::new(0),
             epoch: AtomicU32::new(1),
             ready: AtomicU32::new(0),
+            progress: AtomicU32::new(0),
             failed: AtomicBool::new(false),
             target: AtomicUsize::new(rate as usize * lead as usize / 1000),
         });
@@ -252,7 +257,7 @@ impl Stream {
                     }
                 }
                 let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                    worker(&fw, rate, &state, rx, tx, ui, sink)
+                    worker(&fw, factory, rate, &state, rx, tx, ui, sink)
                 }));
                 if !matches!(result, Ok(Ok(()))) {
                     state.failed.store(true, Release);
@@ -316,6 +321,7 @@ impl Stream {
         self.taken = 0;
         self.last_due = 0;
         self.probe = Probe::default();
+        self.shared.progress.store(0, Relaxed);
         self.shared.epoch.store(self.epoch, Release);
         self.wake();
     }
@@ -339,6 +345,7 @@ impl Stream {
             }
             8 => self.dropped as f64,
             9 => self.shared.target.load(Acquire) as f64 * 1000. / self.rate as f64,
+            77 => self.shared.progress.load(Relaxed) as f64,
             11 => self.shared.misses.load(Relaxed) as f64,
             _ => 0.,
         }

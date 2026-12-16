@@ -8,7 +8,7 @@ use std::{ffi::c_void, fs::File, io::Read, slice, sync::Arc};
 use stream::Stream;
 
 const DESCRIPTION: &[u8] =
-    br#"{"schema_version":1,"id":"org.rackforge.rffm1","version":"0.2.2","state_version":1}"#;
+    br#"{"schema_version":1,"id":"org.rackforge.rffm1","version":"0.3.3","state_version":1}"#;
 include!(concat!(env!("OUT_DIR"), "/defaults.rs"));
 const SCHEMA: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/parameters.json"));
 const CATALOG:&[u8]=br#"{"schema_version":1,"banks":[{"id":"factory","name":"Firmware","order":0}],"presets":[{"id":"felucca","name":"Felucca 1.8.5","bank":"factory","category":"Groovebox","order":0,"tags":[]}]}"#;
@@ -28,6 +28,7 @@ metadata!(catalog, CATALOG);
 
 struct Instance {
     fw: Arc<[u8]>,
+    firmware_id: u32,
     stream: Option<Stream>,
     master: u16,
     velocity: u8,
@@ -38,9 +39,8 @@ struct Instance {
     max: u32,
 }
 
-fn firmware(host: &HostApiV1) -> Option<Arc<[u8]>> {
+fn resource_path(host: &HostApiV1, id: &[u8]) -> Option<String> {
     let get = host.get_resource_path?;
-    let id = b"felucca";
     // SAFETY: host context and resource callback remain valid throughout create.
     let mut buf = vec![0; 32768];
     let size = unsafe {
@@ -52,22 +52,73 @@ fn firmware(host: &HostApiV1) -> Option<Arc<[u8]>> {
             buf.len(),
         )
     };
-    let path = std::str::from_utf8(buf.get(..size)?).ok()?;
+    if size == 0 || size > buf.len() {
+        return None;
+    }
+    buf.truncate(size);
+    String::from_utf8(buf).ok()
+}
+
+fn read_package(path: &str) -> Option<Vec<u8>> {
+    let file = File::open(path).ok()?;
+    let meta = file.metadata().ok()?;
+    if !meta.is_file() || !(1..=rf_fm1_engine::MAX_PACKAGE_BYTES as u64).contains(&meta.len()) {
+        return None;
+    }
     let mut data = Vec::new();
-    File::open(path)
-        .ok()?
-        .take(rf_fm1_engine::MAX_PACKAGE_BYTES as u64 + 1)
+    file.take(rf_fm1_engine::MAX_PACKAGE_BYTES as u64 + 1)
         .read_to_end(&mut data)
         .ok()?;
-    (format!("{:x}", Sha256::digest(&data)) == FIRMWARE_SHA).then(|| data.into())
+    (data.len() == meta.len() as usize).then_some(data)
+}
+
+fn custom_package(path: &str) -> Option<Vec<u8>> {
+    let data = read_package(path)?;
+    rf_fm1_engine::accepts_firmware(&data).then_some(data)
+}
+
+/// # Safety
+/// The control thread supplies two readable, borrowed UTF-8 byte slices.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rackforge_plugin_validate_resource_v1(
+    id: *const u8,
+    n: usize,
+    path: *const u8,
+    len: usize,
+) -> i32 {
+    if id.is_null() || n != 8 || path.is_null() || len == 0 || len > 32768 {
+        return STATUS_INVALID_ARGUMENT;
+    }
+    // SAFETY: both inputs remain valid for the synchronous call.
+    let id = unsafe { slice::from_raw_parts(id, n) };
+    let path = std::str::from_utf8(unsafe { slice::from_raw_parts(path, len) });
+    if id == b"firmware" && path.is_ok_and(|p| custom_package(p).is_some()) {
+        STATUS_OK
+    } else {
+        STATUS_INVALID_ARGUMENT
+    }
+}
+
+fn firmware(host: &HostApiV1) -> Option<(Arc<[u8]>, u32)> {
+    // A damaged private copy must never prevent the user from opening PLAY.
+    let local = resource_path(host, b"firmware");
+    if let Some(bytes) = local.as_deref().and_then(custom_package) {
+        let digest = Sha256::digest(&bytes);
+        let id = u32::from_le_bytes([digest[0], digest[1], digest[2], digest[3]]).max(2);
+        return Some((bytes.into(), id));
+    }
+    let data = read_package(&resource_path(host, b"felucca")?)?;
+    (format!("{:x}", Sha256::digest(&data)) == FIRMWARE_SHA)
+        .then(|| (data.into(), u32::from(local.is_some())))
 }
 
 unsafe extern "C" fn create(host: *const HostApiV1) -> *mut c_void {
-    let Some(fw) = unsafe { host.as_ref() }.and_then(firmware) else {
+    let Some((fw, firmware_id)) = unsafe { host.as_ref() }.and_then(firmware) else {
         return std::ptr::null_mut();
     };
     Box::into_raw(Box::new(Instance {
         fw,
+        firmware_id,
         stream: None,
         master: 900,
         velocity: 100,
@@ -110,8 +161,15 @@ unsafe extern "C" fn activate(
     {
         return STATUS_INVALID_ARGUMENT;
     }
-    let Ok(stream) = Stream::start(v.fw.clone(), rate as u32, v.lead, v.mhz, v.master, v.sink)
-    else {
+    let Ok(stream) = Stream::start(
+        v.fw.clone(),
+        v.firmware_id < 2,
+        rate as u32,
+        v.lead,
+        v.mhz,
+        v.master,
+        v.sink,
+    ) else {
         return STATUS_INTERNAL_ERROR;
     };
     v.stream = Some(stream);
@@ -214,7 +272,8 @@ unsafe extern "C" fn get(p: *mut c_void, index: u32, out: *mut f64) -> i32 {
         13 => v.velocity as f64,
         14..=69 => 0.,
         70..=76 => v.encoder_positions[(index - 70) as usize] as f64,
-        1..=9 | 11 => v.stream.as_ref().map_or(0., |s| s.meter(index)),
+        78 => v.firmware_id as f64,
+        1..=9 | 11 | 77 => v.stream.as_ref().map_or(0., |s| s.meter(index)),
         _ => return STATUS_UNKNOWN_PARAMETER,
     };
     STATUS_OK
@@ -384,6 +443,7 @@ mod tests {
     fn settings_roundtrip_and_migrate_without_partial_changes() {
         let mut instance = Instance {
             fw: Arc::from([]),
+            firmware_id: 0,
             stream: None,
             master: 700,
             velocity: 88,

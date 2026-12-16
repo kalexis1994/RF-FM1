@@ -1,0 +1,229 @@
+/* Studio layout loaded only for the PNG export, after the plugin CSS. */
+:root {
+  background: transparent;
+}
+body:not(.config) {
+  padding: 0;
+  display: block;
+  overflow: hidden;
+  background:
+    radial-gradient(ellipse at 17% 5%, #285369, transparent 57%),
+    radial-gradient(ellipse at 90% 88%, #332254, transparent 55%), #070f1d;
+}
+body:not(.icon)::after {
+  content: "";
+  position: absolute;
+  inset: 0;
+  background:
+    radial-gradient(ellipse at 50% 47%, transparent 42%, #030b1985 100%),
+    linear-gradient(135deg, #42ffdf13, transparent 40%, #794ed82b);
+}
+#instrument {
+  margin: 0;
+  position: absolute;
+}
+.hardware {
+  --depth: 1.85cqw;
+  --bevel: 0.5cqw;
+  --face: linear-gradient(
+    var(--light-angle),
+    #446788,
+    #223855 45%,
+    #15233a 78%,
+    #27213f
+  );
+  --tray: linear-gradient(var(--light-angle), #101d2b, #0b1120);
+  --switch: linear-gradient(var(--light-angle), #435d7f, #22334d 85%);
+  --pad: linear-gradient(var(--light-angle), #446080, #233750 80%);
+  --knob: linear-gradient(var(--light-angle), #445e7c, #0e1625 88%);
+  --line: #d8e8ff;
+}
+header {
+  display: flex;
+  justify-content: space-between;
+  padding-top: 2cqw;
+  height: 7.5cqw;
+}
+.vents {
+  width: 21cqw;
+  height: 2.5cqw;
+  background: repeating-linear-gradient(
+    90deg,
+    #051021 0 0.25cqw,
+    transparent 0.25cqw 0.62cqw
+  );
+  filter: drop-shadow(1px 1px 0 #ffffff48);
+}
+header .brand {
+  column-gap: 1.2cqw;
+  row-gap: 0.35cqw;
+}
+header .brand h1 {
+  font-size: 3.7cqw;
+}
+header .brand svg {
+  width: 4.6cqw;
+  height: auto;
+}
+header .brand .caption {
+  font-size: 1.14cqw;
+  letter-spacing: 0.17em;
+}
+.dial .pointer:after {
+  opacity: 1;
+}
+.key.lit:before {
+  box-shadow:
+    0 0 0.4cqw #62fff7,
+    0 0 1.1cqw #0cfadd,
+    0 0 2.4cqw #00c7de;
+}
+.glass {
+  background: #081320;
+}
+.glass canvas {
+  image-rendering: auto;
+}
+.splash #instrument {
+  width: 1385px;
+  top: 50%;
+  left: 50%;
+  transform: translate(-50%, -57.2%) perspective(2800px) rotateX(31deg)
+    rotateY(5deg) rotateZ(-12deg);
+  filter: drop-shadow(32px 75px 45px #000c);
+}
+.splash .label {
+  font-size: 1.42cqw;
+}
+.banner #instrument {
+  width: 1890px;
+  left: 484px;
+  top: -250px;
+  transform-origin: 37.6% 34%;
+  transform: perspective(2600px) rotateX(28deg) rotateY(5deg) rotateZ(-13deg);
+}
+.banner .hardware header,
+.banner #voice .label {
+  visibility: hidden;
+}
+body.banner::after {
+  background:
+    linear-gradient(
+      90deg,
+      #07101c 1%,
+      #0b1729 35%,
+      #0d1c30f5 46%,
+      transparent 65%
+    ),
+    linear-gradient(145deg, #27e4cb26, transparent 70%, #7251e138);
+}
+.banner > .brand {
+  position: absolute;
+  z-index: 1;
+  top: 50%;
+  transform: translateY(-50%);
+  left: 168px;
+  column-gap: 30px;
+  row-gap: 20px;
+  text-shadow: 0 4px 18px #0008;
+}
+.banner > .brand h1 {
+  font-size: 114px;
+}
+.banner > .brand svg {
+  width: 125px;
+  height: auto;
+  filter: drop-shadow(0 0 20px #2cecc846);
+}
+.banner > .brand .caption {
+  font: 600 30px/1.2 var(--font);
+  letter-spacing: 0.31em;
+  color: #a9cbe2;
+}
+body.icon {
+  background: transparent;
+}
+.icon #instrument {
+  width: 484px;
+  left: 14px;
+  top: 10px;
+}
+.icon .hardware {
+  --case-radius: 92px;
+  --bevel: 9px;
+  --depth: 13px;
+  height: 480px;
+}
+.icon header,
+.icon #macros,
+.icon .label,
+.icon .right,
+.icon #octaves,
+.icon #voice .dial:nth-child(n + 3) {
+  display: none;
+}
+.icon .panel {
+  display: block;
+  padding: 0;
+  height: 100%;
+}
+.icon #voice,
+.icon .display,
+.icon #keys {
+  position: absolute;
+}
+.icon #voice {
+  inset: 46px auto auto 35px !important;
+  width: 120px !important;
+  display: grid;
+  grid-template-columns: 1fr;
+  grid-template-rows: 1fr 1fr;
+  gap: 22px;
+}
+.icon .rotary {
+  width: 110px;
+}
+.icon .dial .pointer:after {
+  width: 15%;
+  height: 29%;
+  border-radius: 3px;
+}
+.icon .display {
+  inset: 40px 40px auto auto !important;
+  width: 262px !important;
+}
+.icon .glass {
+  width: 87%;
+  border-radius: 24px;
+  display: grid;
+  place-items: center;
+  background: radial-gradient(ellipse, #123839, #040f1b);
+}
+.icon .glass svg {
+  width: 89%;
+  height: auto;
+  color: #60ffdf;
+  stroke-width: 5;
+  filter: drop-shadow(0 0 10px #19ffca8a);
+}
+.icon #keys {
+  inset: 326px 39px auto !important;
+  width: auto !important;
+  height: 118px !important;
+  border-radius: 42px;
+  display: flex;
+  gap: 12px;
+  padding: 10px;
+  aspect-ratio: auto;
+}
+.icon .key {
+  position: relative;
+  inset: auto;
+  flex: 1;
+  height: 100%;
+  border-radius: 32px;
+}
+.icon .key:before {
+  width: 25%;
+  height: 60%;
+}

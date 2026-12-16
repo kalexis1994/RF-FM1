@@ -13,8 +13,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     assert_eq!(catalog.presets[0].id, "felucca");
     instance.load_preset("felucca")?;
     let (schema, values) = rackforge_core::plugin_parameters(&plugin, &mut instance)?;
-    assert_eq!(schema.parameters.len(), 77);
-    assert_eq!(values.len(), 77);
+    assert_eq!(schema.parameters.len(), 79);
+    assert_eq!(values.len(), 79);
     println!(
         "Desktop discovery OK: {} {}, Felucca, {} parameters",
         package.manifest().id,

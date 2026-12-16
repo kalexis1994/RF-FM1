@@ -12,6 +12,15 @@ pub const RATE: usize = 44_100;
 pub const MAX_PACKAGE_BYTES: usize = 4 * 1024 * 1024;
 pub type Frame = [i16; 2];
 
+/// Parse the container and check its target without executing firmware code.
+pub fn accepts_firmware(package: &[u8]) -> bool {
+    (1..=MAX_PACKAGE_BYTES).contains(&package.len())
+        && std::panic::catch_unwind(|| {
+            stock_from_package(package, None).is_ok_and(|stock| stock.board == Board::Fm1)
+        })
+        .unwrap_or(false)
+}
+
 pub struct Engine {
     machine: Machine,
     cursor: usize,

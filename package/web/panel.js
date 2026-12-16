@@ -53,7 +53,7 @@ setPanelLight(315, 40);
 
 const $ = (id) => document.getElementById(id);
 const protocol = "rackforge.plugin.web@1";
-const values = Array(77).fill(0).fill(64, 70),
+const values = Array(79).fill(0).fill(64, 70, 77),
   base = values.slice(),
   requests = new Map(),
   writes = new Map();
@@ -99,18 +99,19 @@ const details = [
   "Play",
   "Record",
 ];
-const canPlay = () => connected && values[7] === 1 && !context?.isolated;
+const canPlay = () =>
+  connected && !loading && values[7] === 1 && !context?.isolated;
 
 function notice(message) {
   $("problem").textContent = message;
   $("notice").hidden = !message;
 }
-function request(method, params, done) {
+function request(method, params, done, timeout = 4500) {
   const request_id = "fm1-" + ++serial;
   const timer = setTimeout(() => {
     requests.delete(request_id);
     done(undefined, "RackForge did not respond.");
-  }, 4500);
+  }, timeout);
   requests.set(request_id, { timer, done });
   parent.postMessage(
     { protocol, kind: "request", request_id, method, params },
@@ -120,11 +121,13 @@ function request(method, params, done) {
 // RackForge delivers MIDI Learn changes through its parameter snapshots.
 // Keep local endless turns independent of the controller's finite travel.
 function receiveValue(index, value) {
-  if (index >= 70 && index < values.length && value !== values[index])
+  // The first frame can arrive before the final progress update.
+  if (index === 77 && value < values[77]) hasFrame = false;
+  if (index >= 70 && index < 77 && value !== values[index])
     dials.get(index - 70).turn(value - values[index]);
   values[index] = value;
 }
-function sync() {
+function sync(after) {
   request("plugin.parameters", {}, (result, error) => {
     if (error || !Array.isArray(result?.values)) {
       connected = false;
@@ -132,11 +135,12 @@ function sync() {
     } else {
       for (const item of result.values)
         if (!writes.has(item.index)) receiveValue(item.index, item.value);
-      connected = result.values.some((p) => p.index === 76);
+      connected = result.values.some((p) => p.index === 78);
       notice(connected ? "" : "Update RF-FM1 to use this panel.");
       if (connected && result.panel_base64) receiveFrame(result.panel_base64);
     }
-    draw();
+    if (typeof after === "function") after();
+    else draw();
   });
 }
 // Serialize each control independently. Retain both edges of a key, but
@@ -450,19 +454,278 @@ function receiveFrame(text) {
       btn.classList.toggle("lit", intensity > 0.5);
       btn.classList.toggle("midi", id >= 14 && !!(mask & (1 << (id - 14))));
     });
-    for (const [id, index] of [
-      ["left", 43],
-      ["right", 44],
-    ]) {
-      const db = 20 * Math.log10(Math.max(packet[index] / 255, 0.001));
-      $(id).style.clipPath = "inset(0 " + (-db * 100) / 60 + "% 0 0)";
-    }
     hasFrame = true;
-    if (canPlay()) $("cover").hidden = true;
+    if (canPlay() && values[77] === 100) $("cover").hidden = true;
   } catch {
     notice("The host sent an invalid display frame.");
   }
 }
+
+// File grants are managed by RackForge. Only the chosen firmware is installed.
+const factoryFile = "felucca-1.8.5.fwsc";
+const library = $("library");
+let known = [],
+  grants = [],
+  chosen = null,
+  loading = false,
+  picking = false;
+let pendingName = "";
+const fingerprint = (item) =>
+  parseInt(item.sha256.slice(0, 8).match(/../g).reverse().join(""), 16);
+function activeName() {
+  if (values[78] < 2) return "Felucca 1.8.5";
+  const item = known.find((f) => fingerprint(f) === values[78]);
+  if (item) return item.name + " " + item.version;
+  try {
+    return (
+      localStorage.getItem("rf-fm1.file." + values[78]) || "Local firmware"
+    );
+  } catch {
+    return "Local firmware";
+  }
+}
+function displayFirmware() {
+  const name = activeName();
+  $("current").textContent = name;
+  $("choose").title = "Firmware library · " + name;
+  $("configName").textContent = name;
+  $("choose").disabled = $("configFirmware").disabled =
+    !connected || !!context?.isolated || loading;
+  if (values[78] === 1) $("status").textContent = "Using fallback";
+}
+function renderLibrary() {
+  const query = $("filter").value.trim().toLowerCase();
+  const list = $("choices");
+  list.replaceChildren();
+  const byName = new Map(
+    known.map((item, i) => [item.file, { ...item, rank: i }]),
+  );
+  const files = [{ display_name: factoryFile, grant_id: "" }, ...grants];
+  const rows = files
+    .map((grant) => ({ grant, meta: byName.get(grant.display_name) }))
+    .sort((a, b) => (a.meta?.rank ?? -1) - (b.meta?.rank ?? -1));
+  $("total").textContent = files.length;
+  const active = activeName();
+  for (const { grant, meta } of rows) {
+    const factory = !grant.grant_id;
+    const name = meta?.name || grant.display_name.replace(/\.fwsc$/i, "");
+    const label = meta ? name + " " + meta.version : name;
+    const on = factory
+      ? values[78] === 0
+      : meta
+        ? values[78] === fingerprint(meta)
+        : active === label;
+    if (
+      ![name, grant.display_name, meta?.author, meta?.version]
+        .join(" ")
+        .toLowerCase()
+        .includes(query)
+    )
+      continue;
+    const row = document.createElement("button");
+    row.type = "button";
+    row.className = "fwRow";
+    row.setAttribute(
+      "aria-pressed",
+      String(grant.grant_id === chosen?.grant_id),
+    );
+    row.title = grant.display_name;
+    const title = document.createElement("strong"),
+      details = document.createElement("small"),
+      badge = document.createElement("span");
+    title.textContent = name;
+    details.textContent = meta
+      ? meta.version + " · " + Math.round(meta.size / 1000) + " KB"
+      : "Local file";
+    badge.textContent = on
+      ? "Active"
+      : factory
+        ? "Built in"
+        : meta
+          ? "↓ " + meta.installs.toLocaleString("en")
+          : "Local";
+    row.classList.toggle("current", on);
+    row.append(title, details, badge);
+    row.onclick = () => {
+      if (loading || picking) return;
+      chosen = grant;
+      for (const el of list.children)
+        el.setAttribute("aria-pressed", String(el === row));
+      $("loadFirmware").disabled = false;
+      $("loadFirmware").textContent = on
+        ? "Reload"
+        : factory
+          ? "Restore"
+          : "Load";
+      $("fwError").hidden = true;
+      $("fwDetail").textContent = meta
+        ? meta.author + " · " + meta.repo
+        : grant.display_name;
+    };
+    list.append(row);
+  }
+  $("empty").hidden = !!list.children.length;
+}
+function libraryError(message) {
+  $("fwError").textContent = message;
+  $("fwError").hidden = !message;
+}
+function resetChoice() {
+  chosen = null;
+  $("loadFirmware").disabled = true;
+  $("loadFirmware").textContent = "Load";
+  $("fwDetail").textContent = "Choose a firmware to load";
+}
+function receiveGrants(items) {
+  grants = items.filter(
+    (g) =>
+      g?.resource_id === "firmware" &&
+      g.kind === "file" &&
+      /\.fwsc$/i.test(g.display_name),
+  );
+  renderLibrary();
+}
+function openLibrary() {
+  if (loading || library.open) return;
+  release();
+  resetChoice();
+  $("filter").value = "";
+  libraryError("");
+  renderLibrary();
+  library.showModal();
+  $("addFiles").disabled = !context?.host?.desktop_resource_picker;
+  if ($("addFiles").disabled) {
+    libraryError("Open the updated RackForge Desktop to switch firmware.");
+    return;
+  }
+  request("plugin.resource_bindings", {}, (items, error) => {
+    if (error || !Array.isArray(items))
+      return libraryError(error || "Library unavailable.");
+    receiveGrants(items);
+  });
+}
+$("filter").oninput = () => {
+  resetChoice();
+  renderLibrary();
+};
+$("choose").onclick = $("configFirmware").onclick = openLibrary;
+$("closeLibrary").onclick = () => library.close();
+library.oncancel = (e) => {
+  if (loading || picking) e.preventDefault();
+};
+$("addFiles").onclick = () => {
+  if (loading || picking) return;
+  picking = true;
+  resetChoice();
+  libraryError("");
+  $("addFiles").disabled = $("closeLibrary").disabled = true;
+  $("addFiles").textContent = "Choosing…";
+  request(
+    "plugin.select_resource",
+    { resource_id: "firmware", extensions: ["fwsc"], multiple: true },
+    (result, error) => {
+      picking = false;
+      $("addFiles").disabled = $("closeLibrary").disabled = false;
+      $("addFiles").textContent = "+ Add files";
+      if (error) {
+        if (!/cancel/i.test(error)) libraryError(error);
+        return;
+      }
+      const entries = (Array.isArray(result) ? result : [result]).filter(
+        (f) => f?.grant_id && /\.fwsc$/i.test(f.display_name),
+      );
+      if (!entries.length) return libraryError("Select an FM-1 .fwsc file.");
+      $("filter").value = "";
+      receiveGrants([
+        ...new Map(
+          [...entries, ...grants].map((g) => [g.grant_id, g]),
+        ).values(),
+      ]);
+      const match = [...$("choices").children].find(
+        (el) => el.title === entries[0].display_name,
+      );
+      match?.click();
+      match?.scrollIntoView({ block: "nearest" });
+    },
+    610000,
+  );
+};
+$("loadFirmware").onclick = () => {
+  if (!chosen || loading || picking || !context?.host?.desktop_resource_picker)
+    return;
+  const grant = chosen;
+  const local = !!grant.grant_id;
+  loading = true;
+  release();
+  libraryError("");
+  $("loadFirmware").disabled =
+    $("addFiles").disabled =
+    $("closeLibrary").disabled =
+    $("filter").disabled =
+      true;
+  $("loadFirmware").textContent = "Loading…";
+  $("fwDetail").textContent = "Checking firmware…";
+  pendingName = grant.display_name.replace(/\.fwsc$/i, "");
+  library.classList.add("working");
+  const method = !local
+    ? "plugin.clear_resource"
+    : context.surface === "config"
+      ? "plugin.install_resource"
+      : "plugin.activate_resource";
+  request(
+    method,
+    {
+      target_resource_id: "firmware",
+      grant_id: grant.grant_id,
+      entry_id: null,
+    },
+    (_, error) => {
+      library.classList.remove("working");
+      $("addFiles").disabled =
+        $("closeLibrary").disabled =
+        $("filter").disabled =
+          false;
+      if (error) {
+        loading = false;
+        pendingName = "";
+        resetChoice();
+        libraryError(
+          /reject|invalid|validat/i.test(error)
+            ? "This file is not a valid FM-1 firmware (4 MiB maximum)."
+            : error,
+        );
+        draw();
+        return;
+      }
+      library.close();
+      hasFrame = false;
+      previousStatus = -1;
+      values[7] = values[77] = 0;
+      draw();
+      sync(() => {
+        loading = false;
+        if (connected && local && values[78] > 1) {
+          try {
+            localStorage.setItem("rf-fm1.file." + values[78], pendingName);
+          } catch {}
+        }
+        pendingName = "";
+        draw();
+      });
+    },
+    35000,
+  );
+};
+fetch("community.json")
+  .then((r) => r.json())
+  .then((catalog) => {
+    known = catalog.firmwares;
+    displayFirmware();
+    if (library.open) renderLibrary();
+  })
+  .catch(() => {
+    /* File names still work offline on hosts without metadata. */
+  });
 
 let previousStatus = -1;
 function draw() {
@@ -493,9 +756,10 @@ function draw() {
     clearTimeout(bootTimer);
     if (ready && !hasFrame)
       bootTimer = setTimeout(() => {
-        if (!hasFrame)
-          $("cover").textContent =
-            "Live LCD requires the updated RackForge host";
+        if (!hasFrame) {
+          $("bootLabel").textContent = "Waiting for LCD";
+          sync();
+        }
       }, 2500);
   }
   $("status").textContent = !connected
@@ -508,15 +772,26 @@ function draw() {
           ? "Ready"
           : "Starting";
   $("light").className = ready ? "ready" : failed ? "error" : "";
-  $("cover").hidden = ready && hasFrame;
-  if (!ready)
-    $("cover").textContent = context?.isolated
-      ? "Open in Play to perform"
-      : failed
-        ? "Engine stopped"
-        : connected
-          ? "Starting Felucca"
-          : "Connecting to RackForge";
+  displayFirmware();
+  const booting = loading || values[77] < 100;
+  $("cover").hidden = !failed && connected && !booting && hasFrame;
+  $("cover").classList.toggle("stopped", failed || !!context?.isolated);
+  $("bootLabel").textContent = context?.isolated
+    ? "Open in Play"
+    : failed
+      ? "Boot failed"
+      : !connected
+        ? "Connecting"
+        : loading
+          ? "Loading"
+          : values[77] < 100
+            ? "Starting"
+            : "Preparing LCD";
+  $("bootName").textContent = failed
+    ? "Choose another firmware"
+    : pendingName || activeName();
+  $("bootProgress").value = values[77];
+  $("bootProgress").hidden = failed || !connected || !!context?.isolated;
   for (const key of contacts) key.disabled = !ready;
   for (const { el } of dials.values()) {
     el.setAttribute("aria-disabled", String(!ready));
@@ -552,8 +827,7 @@ function draw() {
     $(id).classList.toggle("warn", issue);
   }
   $("settings").classList.toggle("warn", warning);
-  $("latency").textContent = $("last").textContent =
-    count > base[2] ? latency.toFixed(1) + " ms" : "—";
+  $("last").textContent = count > base[2] ? latency.toFixed(1) + " ms" : "—";
 }
 
 window.addEventListener("message", (e) => {
@@ -587,7 +861,8 @@ window.addEventListener("message", (e) => {
     )
       return;
     receiveValue(m.parameter_index, m.value);
-    if (connected && m.parameter_index < 14) draw();
+    if (connected && (m.parameter_index < 14 || m.parameter_index >= 77))
+      draw();
   } else if (m.kind === "panel_frame") {
     receiveFrame(m.data);
   } else if (m.kind === "response") {
@@ -636,7 +911,7 @@ $("lead").oninput = (e) => {
 };
 $("lead").onchange = (e) => send(0, +e.target.value);
 $("retry").onclick = sync;
-$("settings").onclick = $("onset").onclick = () => {
+$("settings").onclick = () => {
   release();
   $("engine").showModal();
   draw();

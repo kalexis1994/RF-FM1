@@ -59,6 +59,17 @@ fn main() {
             "kind":{"type":"integer","minimum":0,"maximum":127,"default":64,"step":1}
         }));
     }
+    for (id, name, max) in [
+        ("boot_progress", "Firmware startup", 100u32),
+        ("firmware_id", "Local firmware identifier", u32::MAX),
+    ] {
+        let index = controls.len();
+        controls.push(json!({
+            "index":index, "order":index, "page":"engine", "id":id, "name":name,
+            "kind":{"type":"meter","minimum":0,"maximum":max},
+            "flags":{"read_only":true},"suggested_control":"meter"
+        }));
+    }
     let p = &mut schema["parameters"];
     assert_eq!(p[0]["id"], "buffer_target");
     assert_eq!(p[10]["id"], "emulated_clock");

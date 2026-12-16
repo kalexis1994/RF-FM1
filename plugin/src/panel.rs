@@ -24,7 +24,6 @@ pub struct Action {
 pub struct Panel {
     pub sink: Option<Sink>,
     bytes: Vec<u8>,
-    peaks: [f32; 2],
     notes: u32,
     last_poll: u64,
     // A press and release may arrive during one host callback. Let the
@@ -92,22 +91,9 @@ impl Panel {
             return;
         }
         let leds = machine.panel_leds();
-        encode(
-            &mut self.bytes,
-            &leds,
-            self.peaks,
-            self.notes,
-            machine.display_rgb565(),
-        );
+        encode(&mut self.bytes, &leds, self.notes, machine.display_rgb565());
         // SAFETY: all bytes remain live until the synchronous copy returns.
-        if unsafe { (sink.publish)(sink.context, self.bytes.as_ptr(), self.bytes.len()) } {
-            self.peaks = [0.; 2];
-        }
-    }
-    pub fn observe(&mut self, frame: [f32; 2]) {
-        for (peak, x) in self.peaks.iter_mut().zip(frame) {
-            *peak = peak.max(x.abs());
-        }
+        unsafe { (sink.publish)(sink.context, self.bytes.as_ptr(), self.bytes.len()) };
     }
     pub fn midi(&mut self, [status, key, v]: [u8; 3]) {
         match status {
@@ -125,13 +111,13 @@ impl Panel {
     }
 }
 
-// v1: mode (0=raw, 1=RLE), 41 LED intensities, stereo peaks, 27-bit key mask,
+// v1: mode (0=raw, 1=RLE), 41 LED intensities, 2 reserved bytes, 27-bit key mask,
 // then 240x240 little-endian RGB565. Fall back to raw for high-entropy screens.
-fn encode(buf: &mut Vec<u8>, leds: &[u8; 41], peaks: [f32; 2], notes: u32, lcd: &[u16]) {
+fn encode(buf: &mut Vec<u8>, leds: &[u8; 41], notes: u32, lcd: &[u16]) {
     buf.clear();
     buf.extend_from_slice(&[1, 1]);
     buf.extend_from_slice(leds);
-    buf.extend_from_slice(&peaks.map(|v| (v * 255.).round() as u8));
+    buf.extend_from_slice(&[0, 0]); // Keep the v1 offsets for older panels.
     buf.extend_from_slice(&notes.to_le_bytes());
     let header = buf.len();
     for run in lcd.chunk_by(|a, b| a == b) {
@@ -154,16 +140,10 @@ mod tests {
     #[test]
     fn packet_size_and_fallback() {
         let mut v = Vec::new();
-        encode(&mut v, &[0; 41], [1., 0.], 5, &vec![0xf800; 57600]);
+        encode(&mut v, &[0; 41], 5, &vec![0xf800; 57600]);
         assert_eq!(v.len(), 53);
-        assert_eq!(&v[43..], &[255, 0, 5, 0, 0, 0, 0, 225, 0, 248]);
-        encode(
-            &mut v,
-            &[0; 41],
-            [0.; 2],
-            0,
-            &(0..57600).collect::<Vec<_>>(),
-        );
+        assert_eq!(&v[43..], &[0, 0, 5, 0, 0, 0, 0, 225, 0, 248]);
+        encode(&mut v, &[0; 41], 0, &(0..57600).collect::<Vec<_>>());
         assert_eq!((v[1], v.len()), (0, 115249));
         assert!(v.len() <= rackforge_plugin_api::abi::MAX_PANEL_BYTES);
     }

@@ -1,11 +1,13 @@
 # RF-FM1
 
-Windows x64 and Raspberry Pi 4B (Linux aarch64) prototype for playing Felucca 1.8.5 through a native RackForge
-instrument. The offline lab also accepts other trusted local FM-1 firmware.
+Native RackForge instrument for Windows x64 and Raspberry Pi 4B (Linux aarch64).
+Play the built-in Felucca 1.8.5 or select trusted local FM-1 firmware.
 PLAY connects the hardware controls and live LCD to the running firmware.
 Click the screen or Large LCD to switch to the emulator layout. Engine and
 CONFIG show audio settings and latency counters. Flash changes are temporary.
-The live build accepts only the verified Felucca package.
+In PLAY, click the current firmware name to search the library, load
+a different firmware or add several .fwsc files at once. See the
+[firmware guide](docs/PANEL.md#firmware-library) before switching.
 
 ## Raspberry Pi 4B
 
@@ -17,7 +19,7 @@ Felucca settings and a paced stress test without an audio device.
 The [panel guide](docs/PANEL.md) covers controls, the Core bridge and tests.
 On Windows, after preparing an audition, close the earlier Desktop and open
 **Start RF-FM1.cmd**. It uses the prepared host and library without rebuilding.
-For a new build, use the adjacent RackForge checkout with panel support.
+For a new build, use the adjacent RackForge checkout with live panel and runtime resource support.
 Build the embedded web UI and Desktop as described in [Live audio](docs/LIVE.md).
 With Desktop closed, run the following in PowerShell 7 from this repository.
 

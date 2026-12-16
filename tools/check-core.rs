@@ -50,8 +50,8 @@ fn main() {
         if block % 10 == 0 {
             let (schema, values) =
                 rackforge_core::plugin_parameters(&plugin, &mut instance).unwrap();
-            assert_eq!(schema.parameters.len(), 77);
-            assert_eq!(values.len(), 77);
+            assert_eq!(schema.parameters.len(), 79);
+            assert_eq!(values.len(), 79);
             if let Some(packet) = panel.read() {
                 assert!(packet.starts_with("AQ") && packet.len() <= 174764);
                 screens.insert(packet);
