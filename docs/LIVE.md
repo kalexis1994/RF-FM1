@@ -2,9 +2,10 @@
 
 ## Raspberry Pi 4 Model B
 
-See [0.3.9 parallel DSP measurements](PI4-PARALLEL.md) for the current
+See [0.3.10 concurrent CPU measurements](PI4-DUAL.md) for the current
 CoralFlower results and [0.3.6 firmware profiles](PI4-CORAL.md) for the
-nine tuned defaults. See also [0.3.8 DSP and worker measurements](PI4-DSP.md),
+nine tuned defaults. See also [0.3.9 parallel DSP measurements](PI4-PARALLEL.md),
+[0.3.8 DSP and worker measurements](PI4-DSP.md),
 [0.3.7 CPU synchronization results](PI4-SYNC.md),
 [0.3.5](PI4-JIT.md), [0.3.4](PI4-PROFILES.md) and [0.3.3](PI4-FIRMWARE.md).
 
@@ -33,10 +34,10 @@ rustup target add aarch64-unknown-linux-gnu
 ~~~
 
 If several RackForge builds are present, pass `-Store` to select the
-matching packager. The 0.3.9 measurements used
+matching packager. The 0.3.10 measurements used
 `../rackforge/target/rf-fm1-ui/release/rackforge-store.exe`.
 
-The script applies the ARM64 JIT, CPU synchronization and both DSP patches to local
+The script applies the ARM64 JIT, DSP and CPU scheduling patches to local
 copies of fm1-core and fm1-soc under the ignored target directory.
 Cargo uses these copies for this build only.
 Use the optional switch `-UpstreamJit` to rebuild with the original JIT
@@ -103,6 +104,10 @@ In the Pi build each queue entry contains two stereo source frames and the
 phase. The callback interpolates the output sample while the producer
 can emulate the next batch. Other builds queue the interpolated samples.
 The optional stereo mix helpers operate on private copies of guest data.
+During eligible queue waits, a CPU0 worker can execute future slices while
+the renderer runs CPU1. Shared reads are validated before each commit.
+The automatic policy stops speculative work when reuse is low. For
+controlled testing, see [CPU scheduling modes](PI4-DUAL.md#scheduling-policy).
 A separate worker handles panel compression and publication. At most
 one snapshot can be in flight. A slow reader can miss display updates.
 

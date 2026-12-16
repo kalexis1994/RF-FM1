@@ -1,0 +1,643 @@
+--- a/fm1-core/src/lib.rs
++++ b/fm1-core/src/lib.rs
+@@ -206,13 +206,15 @@
+
+ /// Shape of a decoded queue wait in immutable XIP. Never cache data
+ /// addresses, the mailbox contents or the guest's timer value.
+-#[derive(Clone, Copy, Debug)]
++#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+ struct TimerPoll {
+     pcs: [u32; 10],
+     end_pc: u32,
+     x: u8, y: u8, q: u8, status: u8, clock: u8, start: u8,
+     head: u32, tail: u32, flag: u32, off: u32, timeout: u32,
+ }
++
++pub mod ahead;
+
+ /// CPU architectural state.
+ #[derive(Debug, Default)]
+@@ -451,14 +453,32 @@
+         if id == 0 { return false; }
+         let i = id as usize - 1;
+         let b = self.blocks[i];
+-        if b.pc != self.pc || b.ops != 3 || self.bver[i] != version { return false; }
++        if b.pc != self.pc || self.bver[i] != version || !(1..=3).contains(&b.ops) { return false; }
+         let p = b.start as usize;
+-        let ops = &self.bops[p..p + 3];
++        // A slice may end after the load or the NOP. Validate both the
++        // suffix we are about to run and the complete lap in current RAM.
++        let Fast::BrR { cond: Cond::Eq, target: head, .. } =
++            self.bops[p + b.ops as usize - 1].fast else { return false };
++        let Some(&index) = self.bmap.get(icache_slot(head)) else { return false };
++        if index == 0 { return false; }
++        let h = index as usize - 1;
++        let block = self.blocks[h];
++        if block.pc != head || block.ops != 3 || self.bver[h] != version { return false; }
++        let start = block.start as usize;
++        let ops = &self.bops[start..start + 3];
++        let suffix = &self.bops[p..p + b.ops as usize];
++        if b.ops < 3 {
++            let offset = ops[..3-b.ops as usize].iter().map(|o| o.len as u32).sum::<u32>();
++            if head.wrapping_add(offset) != self.pc || suffix.iter().any(|o| o.careful || o.pair_head)
++                || (b.ops == 2 && !matches!(suffix[0].fast, Fast::Nop)) { return false; }
++        }
+         let [BOp { fast: Fast::LdW { d, b, off }, .. }, BOp { fast: Fast::Nop, .. },
+              BOp { fast: Fast::BrR { a, b: cmp, cond: Cond::Eq, target }, .. }] = ops else { return false };
+-        if *target != self.pc || d != a || ops.iter().any(|o| o.careful || o.pair_head) {
++        if *target != head || d != a || ops.iter().any(|o| o.careful || o.pair_head) {
+             return false;
+         }
++        let Fast::BrR { a: lhs, b: rhs, .. } = suffix.last().unwrap().fast else { return false };
++        if lhs != *a || rhs != *cmp { return false; }
+         let value = self.regs[(d & 15) as usize];
+         self.regs[(cmp & 15) as usize] == value &&
+             read(self.regs[(b & 15) as usize].wrapping_add(*off)) == Some(value)
+@@ -5072,6 +5092,89 @@
+         cpu.regs[2] = 0;
+         assert_eq!(cpu.try_timer_wait(128, read, Some), None);
+         assert_eq!(cpu.insn_count, 0);
++    }
++
++
++    fn wait_ram(addr: u32) -> Option<u32> {
++        match addr { 4 => Some(42), 8 => Some(43), 12 => Some(0), _ => None }
++    }
++
++    #[test]
++    fn concurrent_wait_rejects_stale_reads_without_mutation() {
++        let mut cpu = poll_cpu();
++        assert_eq!(cpu.try_timer_wait(24, wait_ram, |i| Some(i)), Some(24));
++        let input = cpu.wait_input(wait_ram).unwrap();
++        let batch = input.execute(1024, |i| Some(24+i));
++        assert!(batch.count() > 1);
++        for addr in [4, 8, 12] {
++            let before = (cpu.pc, cpu.regs, cpu.insn_count, cpu.flags);
++            assert!(!batch.commit(&mut cpu, 0, |a| wait_ram(a).map(|v| v + (a == addr) as u32)));
++            assert_eq!(before, (cpu.pc, cpu.regs, cpu.insn_count, cpu.flags));
++        }
++        assert!(!batch.commit(&mut cpu, 0, |_| None));
++        cpu.regs[2] ^= 1;
++        assert!(!batch.commit(&mut cpu, 0, wait_ram));
++        cpu.regs[2] ^= 1;
++        cpu.hold_irq = 1;
++        assert!(!batch.commit(&mut cpu, 0, wait_ram));
++        cpu.hold_irq = 0;
++        cpu.pc_win = Some([(0, 0x1000), (0, 0)]);
++        assert!(!batch.commit(&mut cpu, 0, wait_ram));
++        cpu.pc_win = None;
++        assert!(batch.commit(&mut cpu, 0, wait_ram));
++        assert!(!batch.commit(&mut cpu, 0, wait_ram));
++        assert!(batch.commit(&mut cpu, 1, wait_ram));
++        assert!(!batch.commit(&mut cpu, batch.count(), wait_ram));
++    }
++
++    #[test]
++    fn concurrent_wait_matches_sequential_across_timer_wrap() {
++        for start in 20..30 {
++            let (mut a, mut b) = (poll_cpu(), poll_cpu());
++            let timer = |i:u32| Some((u32::MAX - 24).wrapping_add(i*24/55));
++            assert_eq!(a.try_timer_wait(start, wait_ram, timer), Some(start));
++            assert_eq!(b.try_timer_wait(start, wait_ram, timer), Some(start));
++            let input = a.wait_input(wait_ram).unwrap();
++            let result = std::thread::spawn(move || input.execute(1024, |i| timer(start+i)));
++            let mut expected = Vec::new();
++            for s in 0..crate::ahead::DEPTH as u32 {
++                if b.try_timer_wait(1024, wait_ram, |i| timer(start+s*1024+i)).is_none() { break; }
++                expected.push((b.pc, b.regs, b.flags, b.insn_count));
++            }
++            let batch = result.join().unwrap();
++            assert!(!expected.is_empty());
++            assert_eq!(batch.count(), expected.len());
++            for (i, state) in expected.into_iter().enumerate() {
++                assert!(batch.commit(&mut a, i, wait_ram));
++                assert_eq!((a.pc, a.regs, a.flags, a.insn_count), state);
++            }
++            assert_eq!(a.wait_input(wait_ram).unwrap().execute(1024, |_| None).count(), 0);
++        }
++    }
++
++    #[test]
++    fn idle_poll_resumes_at_each_instruction() {
++        let pc = 0x0200_0000;
++        let mut cpu = Cpu::new(pc);
++        cpu.bmap = vec![1, 2, 3];
++        for (j, fast) in [Fast::LdW { d: 2, b: 4, off: 4 }, Fast::Nop,
++                          Fast::BrR { a: 2, b: 1, cond: Cond::Eq, target: pc }].into_iter().enumerate() {
++            cpu.bops.push(BOp { fast, len: 2, careful: false, pair_head: false, glue: false });
++            cpu.blocks.push(Block { pc: pc+2*j as u32, start: j as u32, bytes: (6-2*j) as _,
++                                    ops: (3-j) as _, instructions: (3-j) as _ });
++            cpu.bver.push(3);
++        }
++        for j in 0..3 {
++            cpu.pc = pc + 2*j;
++            assert!(cpu.idle_ram_poll(3, |a| (a == 4).then_some(0)));
++            assert!(!cpu.idle_ram_poll(3, |_| Some(1)));
++            cpu.bver[0] = 2;
++            assert!(!cpu.idle_ram_poll(3, |_| Some(0)));
++            cpu.bver[0] = 3;
++            cpu.regs[1] = 1;
++            assert!(!cpu.idle_ram_poll(3, |_| Some(0)));
++            cpu.regs[1] = 0;
++        }
+     }
+
+     #[test]
+diff --git a/fm1-core/src/ahead.rs b/fm1-core/src/ahead.rs
+new file mode 100644
+--- /dev/null
++++ b/fm1-core/src/ahead.rs
+@@ -0,0 +1,154 @@
++//! A read-only CPU0 transaction for the decoded ISR queue wait.
++//! No bus, JIT pointers, or borrow of the live CPU crosses threads.
++use super::*;
++
++#[derive(Clone, Copy, Debug)]
++pub struct WaitInput {
++    poll: TimerPoll,
++    pc: u32,
++    regs: [u32; 16],
++    words: [(u32, u32); 3],
++}
++
++#[derive(Default, Clone, Copy, Debug)]
++struct Position {
++    pc: u32,
++    x: u32,
++    y: u32,
++    flags: u32,
++}
++
++impl Position {
++    fn read(cpu: &Cpu, poll: TimerPoll) -> Self {
++        Self {
++            pc: cpu.pc,
++            x: cpu.regs[poll.x as usize],
++            y: cpu.regs[poll.y as usize],
++            flags: cpu.flags,
++        }
++    }
++}
++
++pub const DEPTH: usize = 4;
++
++pub struct WaitBatch {
++    input: WaitInput,
++    count: usize,
++    limit: u32,
++    end: [Position; DEPTH],
++}
++
++impl Cpu {
++    pub fn wait_input(&self, ram: impl Fn(u32) -> Option<u32>) -> Option<WaitInput> {
++        let p = self.timer_poll?;
++        if !p.pcs.contains(&self.pc) {
++            return None;
++        }
++        let addr = |r: u8, off: u32| self.regs[r as usize].wrapping_add(off);
++        let addresses = [addr(p.q, p.head), addr(p.q, p.tail), addr(p.status, p.flag)];
++        let mut words = [(0, 0); 3];
++        for (dst, a) in words.iter_mut().zip(addresses) {
++            *dst = (a, ram(a)?);
++        }
++        Some(WaitInput {
++            poll: p,
++            pc: self.pc,
++            regs: self.regs,
++            words,
++        })
++    }
++}
++
++impl WaitInput {
++    /// Run consecutive complete slices on a private CPU. We may predict
++    /// beyond a device event, but only the scheduler can accept a slice.
++    pub fn execute(self, limit: u32, timer: impl Fn(u32) -> Option<u32>) -> WaitBatch {
++        let mut cpu = Cpu {
++            pc: self.pc,
++            regs: self.regs,
++            timer_poll: Some(self.poll),
++            jit_on: true,
++            ..Cpu::default()
++        };
++        let mut batch = WaitBatch {
++            input: self,
++            count: 0,
++            limit,
++            end: [Position::default(); DEPTH],
++        };
++        let read = |addr| self.words.iter().find(|p| p.0 == addr).map(|p| p.1);
++        let mut offset = 0u32;
++        for step in &mut batch.end {
++            let Some(next) = offset.checked_add(limit) else {
++                break;
++            };
++            if cpu.try_timer_wait(limit, read, |i| timer(offset + i)) != Some(limit) {
++                break;
++            }
++            *step = Position::read(&cpu, self.poll);
++            batch.count += 1;
++            offset = next;
++        }
++        batch
++    }
++}
++
++impl WaitBatch {
++    pub fn count(&self) -> usize {
++        self.count
++    }
++
++    /// Check the entire read set before changing architectural state.
++    /// The caller checks time, interrupts and the slice boundary first.
++    pub fn commit(&self, cpu: &mut Cpu, index: usize, ram: impl Fn(u32) -> Option<u32>) -> bool {
++        if index >= self.count
++            || !cpu.jit_on
++            || cpu.cost_model
++            || cpu.pc_out
++            || cpu.pc_trip
++            || cpu.pair_pending.is_some()
++            || !cpu.pred_skips.is_empty()
++            || cpu.rep_end != 0
++            || cpu.hold_irq != 0
++            || trace_on()
++        {
++            return false;
++        }
++        let p = self.input.poll;
++        if cpu.timer_poll != Some(p)
++            || cpu.pc_win.is_some_and(|w| {
++                !w.iter()
++                    .any(|&(lo, hi)| lo <= p.pcs[0] && p.end_pc - 1 <= hi)
++            })
++        {
++            return false;
++        }
++        let mut regs = self.input.regs;
++        let mut pc = self.input.pc;
++        if index != 0 {
++            let prev = self.end[index - 1];
++            pc = prev.pc;
++            regs[p.x as usize] = prev.x;
++            regs[p.y as usize] = prev.y;
++        }
++        // Input flags are dead. Every full lap writes SUB flags and
++        // the branches compare registers directly.
++        if cpu.pc != pc
++            || cpu.regs != regs
++            || self
++                .input
++                .words
++                .iter()
++                .any(|&(a, value)| ram(a) != Some(value))
++        {
++            return false;
++        }
++        let out = self.end[index];
++        cpu.regs[p.x as usize] = out.x;
++        cpu.regs[p.y as usize] = out.y;
++        cpu.pc = out.pc;
++        cpu.flags = out.flags;
++        cpu.insn_count += self.limit as u64;
++        true
++    }
++}
+--- a/fm1-soc/src/lib.rs
++++ b/fm1-soc/src/lib.rs
+@@ -34,6 +34,7 @@
+ pub mod fwsc;
+ mod lcd;
+ pub mod machine;
++mod ahead;
+ pub mod p33;
+ pub mod periph;
+ mod ram;
+@@ -399,6 +400,7 @@
+     pub usb: usb::Usb,
+     /// Exact skipping of cpu0's polling loops (`machine::run_blocks`).
+     pub loop_skip: machine::LoopSkip,
++    pub(crate) ahead: ahead::Ahead,
+     /// Chip resets so far (the watchdog's, PR_PWR's: p33.rs), and the cause of one to come
+     /// (`RST_SRC`'s bit), which `machine::run_blocks` carries out.
+     pub resets: u32,
+@@ -578,6 +580,7 @@
+             hwsrc: Default::default(),
+             usb: Default::default(),
+             // (FM1_TRACE: a trace shows every instruction as it runs, not a probe's)
++            ahead: ahead::Ahead::default(),
+             loop_skip: machine::LoopSkip::new(std::env::var_os("FM1_NO_LOOPSKIP").is_none() && std::env::var_os("FM1_TRACE").is_none()),
+             resets: 0,
+             reset_req: None,
+@@ -674,6 +677,7 @@
+             }
+         }
+         self.sfc_reread();
++        self.ahead.invalidate();
+         self.loop_skip.next_try = 0;
+         self.loop_skip.passed = None;
+         self.boot = Some(boot);
+--- a/fm1-soc/src/machine.rs
++++ b/fm1-soc/src/machine.rs
+@@ -903,13 +903,22 @@
+             // cpu0_between already took any deliverable interrupt. These
+             // ten ops cannot change masks or raise new requests.
+             let room = (n - done).min(SLICE).min(soc.periph.tick_room().min(SLICE as u64) as u32 + 1);
+-            if let Some(k) = cpu.try_timer_wait(room, |addr| {
+-                let offset = addr.wrapping_sub(RAM_BASE);
+-                (addr & 3 == 0 && offset as u64 + 4 <= soc.ram.len() as u64)
+-                    .then(|| soc.ram.read32(offset))
+-            }, |i| soc.periph.timer_wait_count(i)) {
++            // All CPU1 stores from the previous slice are now visible.
++            // Do not run past an interrupt, a partial slice or a timer edge.
++            let full = done == 0 && room == SLICE && n == SLICE;
++            let advance = if full && !soc.ahead.disabled && soc.ahead.commit(cpu, &soc.ram, now, soc.periph.wait_clock()) {
++                Some(SLICE)
++            } else {
++                cpu.try_timer_wait(room, |addr| crate::ahead::read(&soc.ram, addr),
++                                   |i| soc.periph.timer_wait_count(i))
++            };
++            if let Some(k) = advance {
+                 soc.periph.cycles += (k - 1) as u64;
+                 done += k;
++                if !soc.ahead.disabled && done == n && n == SLICE && !soc.cpu1_idle && !soc.core_paused(1)
++                    && soc.periph.next_due.saturating_sub(soc.periph.cycles + 1) >= crate::ahead::HORIZON {
++                    soc.ahead.issue(cpu, &soc.ram, soc.periph.cycles + 1, soc.periph.wait_clock());
++                }
+                 continue;
+             }
+         }
+--- a/fm1-soc/src/periph.rs
++++ b/fm1-soc/src/periph.rs
+@@ -55,6 +55,18 @@
+ pub const CPU_HZ: u64 = 240_000_000;
+ /// TIMER4 counts the 24 MHz crystal; TIMER5 runs from OSC/4.
+ const T4_HZ: u64 = 24_000_000;
++
++#[derive(Clone, Copy, PartialEq, Eq)]
++pub(crate) struct WaitClock {
++    base: u64,
++    hz: u64,
++}
++
++impl WaitClock {
++    pub(crate) fn count(self, cycle: u64) -> Option<u32> {
++        Some(mul_div(cycle.checked_sub(self.base)?, T4_HZ, self.hz))
++    }
++}
+
+ /// a * b / c, as u32: in u64 while the product fits (TIMER4's count: 2^64 / 24 M cycles, 53
+ /// minutes at 240 MHz), else in u128, the same quotient (a u128 division is a library call;
+@@ -957,9 +969,13 @@
+
+     // ---- registers ------------------------------------------------------
+
++    pub(crate) fn wait_clock(&self) -> Option<WaitClock> {
++        if self.t4_con & 1 == 0 || !self.in_isr || self.core1_load || self.hz < T4_HZ { return None; }
++        Some(WaitClock { base: self.t4_base, hz: self.hz })
++    }
++
+     pub(crate) fn timer_wait_count(&self, ticks: u32) -> Option<u32> {
+-        if self.t4_con & 1 == 0 || !self.in_isr || self.core1_load || self.hz < T4_HZ { return None; }
+-        Some(mul_div(self.cycles - self.t4_base + ticks as u64, T4_HZ, self.hz))
++        self.wait_clock()?.count(self.cycles.checked_add(ticks as u64)?)
+     }
+
+     pub(crate) fn read_t4_count(&mut self) -> u32 {
+diff --git a/fm1-soc/src/ahead.rs b/fm1-soc/src/ahead.rs
+new file mode 100644
+--- /dev/null
++++ b/fm1-soc/src/ahead.rs
+@@ -0,0 +1,233 @@
++//! CPU0 can run ahead of CPU1 in a read-only queue wait. The renderer
++//! retains ownership of RAM and devices and commits in slice order.
++use crate::machine::SLICE;
++use crate::{periph::WaitClock, ram::Ram, RAM_BASE};
++use fm1_core::{
++    ahead::{WaitBatch, WaitInput},
++    Cpu,
++};
++use std::sync::mpsc::{sync_channel, Receiver, SyncSender};
++use std::thread::{self, JoinHandle};
++
++struct Work {
++    first: u64,
++    clock: WaitClock,
++    state: WaitInput,
++}
++
++struct Reply {
++    first: u64,
++    clock: WaitClock,
++    batch: WaitBatch,
++}
++
++struct Worker {
++    submit: Option<SyncSender<Work>>,
++    results: Receiver<Reply>,
++    handle: Option<JoinHandle<()>>,
++    pending: bool,
++    invalid: bool,
++    ready: Option<Reply>,
++    jobs: u64,
++    misses: u64,
++    conflicts: u64,
++    committed: u64,
++    predicted: u64,
++}
++
++impl Worker {
++    fn new() -> Option<Box<Self>> {
++        if thread::available_parallelism().ok()?.get() < 2 {
++            return None;
++        }
++        let (tx, rx) = sync_channel::<Work>(1);
++        let (out, results) = sync_channel(1);
++        let handle = thread::Builder::new()
++            .name("RF-FM1 CPU0".into())
++            .spawn(move || {
++                while let Ok(Work {
++                    first,
++                    clock,
++                    state,
++                }) = rx.recv()
++                {
++                    let batch = state.execute(SLICE, |i| clock.count(first.checked_add(i as u64)?));
++                    if out
++                        .try_send(Reply {
++                            first,
++                            clock,
++                            batch,
++                        })
++                        .is_err()
++                    {
++                        break;
++                    }
++                }
++            })
++            .ok()?;
++        Some(Box::new(Self {
++            submit: Some(tx),
++            results,
++            handle: Some(handle),
++            ready: None,
++            pending: false,
++            invalid: false,
++            jobs: 0,
++            misses: 0,
++            conflicts: 0,
++            committed: 0,
++            predicted: 0,
++        }))
++    }
++}
++
++impl Drop for Worker {
++    fn drop(&mut self) {
++        let retired = self.submit.is_none();
++        self.submit.take();
++        if let Some(t) = self.handle.take() {
++            let _ = t.join();
++        }
++        if std::env::var_os("RF_FM1_DUAL_STATS").is_some() {
++            eprintln!("RF-FM1 CPU0 retired={retired} jobs={} late={} conflicts={} predicted={} committed={} insns={}",
++                      self.jobs, self.misses, self.conflicts, self.predicted, self.committed,
++                      self.committed * SLICE as u64);
++        }
++    }
++}
++
++#[derive(Default)]
++pub(crate) struct Ahead {
++    worker: Option<Box<Worker>>,
++    tried: bool,
++    force: bool,
++    pub disabled: bool,
++}
++
++#[inline]
++pub(crate) fn read(ram: &Ram, addr: u32) -> Option<u32> {
++    let offset = addr.wrapping_sub(RAM_BASE);
++    (addr & 3 == 0 && offset as u64 + 4 <= ram.len() as u64).then(|| ram.read32(offset))
++}
++
++impl Ahead {
++    pub fn invalidate(&mut self) {
++        if let Some(w) = &mut self.worker {
++            w.ready = None;
++            w.invalid = w.pending;
++        }
++    }
++
++    /// Called after the first tick and interrupt dispatch. A partial slice
++    /// or a device deadline inside it always uses the serial runner.
++    pub fn commit(&mut self, cpu: &mut Cpu, ram: &Ram, now: u64, clock: Option<WaitClock>) -> bool {
++        let Some(worker) = &mut self.worker else {
++            return false;
++        };
++        if worker.pending {
++            let reply = match worker.results.try_recv() {
++                Ok(r) => r,
++                Err(std::sync::mpsc::TryRecvError::Empty) => {
++                    worker.misses += 1;
++                    return false;
++                }
++                Err(std::sync::mpsc::TryRecvError::Disconnected) => {
++                    self.disabled = true;
++                    return false;
++                }
++            };
++            worker.predicted += reply.batch.count() as u64;
++            worker.ready = Some(reply);
++            worker.pending = false;
++            if std::mem::take(&mut worker.invalid) {
++                worker.ready = None;
++                return false;
++            }
++        }
++        let Some(reply) = worker.ready.as_ref() else {
++            return false;
++        };
++        let elapsed = now.wrapping_sub(reply.first);
++        let i = (elapsed / SLICE as u64) as usize;
++        if i >= reply.batch.count() || elapsed % SLICE as u64 != 0 || Some(reply.clock) != clock {
++            worker.ready = None;
++            return false;
++        }
++        if !reply.batch.commit(cpu, i, |a| read(ram, a)) {
++            worker.conflicts += 1;
++            worker.ready = None;
++            return false;
++        }
++        worker.committed += 1;
++        if i + 1 == reply.batch.count() {
++            worker.ready = None;
++        }
++        true
++    }
++
++    /// Submitted at the end of CPU0's slice, immediately before CPU1
++    /// gets the bus. No join, blocking receive or shared raw pointers.
++    pub fn issue(&mut self, cpu: &Cpu, ram: &Ram, first: u64, clock: Option<WaitClock>) {
++        if !self.tried {
++            self.tried = true;
++            let mode = std::env::var("RF_FM1_DUAL").unwrap_or_default();
++            self.force = mode == "parallel";
++            if mode != "serial" {
++                self.worker = Worker::new();
++            }
++            self.disabled = self.worker.is_none();
++        }
++        let Some(worker) = &mut self.worker else {
++            return;
++        };
++        if worker.pending || worker.ready.is_some() {
++            return;
++        }
++        // A wakeup is expensive on a Pi. Keep only runs with room for
++        // a full batch. Reassess at the end of each batch, never mid-flight.
++        if !self.force && worker.jobs >= 128 && !worthwhile(worker.committed, worker.jobs) {
++            worker.submit.take();
++            self.disabled = true;
++            return;
++        }
++        let Some(clock) = clock else { return };
++        let Some(state) = cpu.wait_input(|a| read(ram, a)) else {
++            return;
++        };
++        if let Some(tx) = &worker.submit {
++            if tx
++                .try_send(Work {
++                    first,
++                    clock,
++                    state,
++                })
++                .is_ok()
++            {
++                worker.jobs += 1;
++                worker.pending = true;
++            }
++        }
++    }
++}
++
++pub(crate) const HORIZON: u64 = SLICE as u64 * fm1_core::ahead::DEPTH as u64;
++
++fn worthwhile(committed: u64, jobs: u64) -> bool {
++    committed * 8 >= jobs * fm1_core::ahead::DEPTH as u64 * 7
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    #[test]
++    fn concurrent_wait_bounds_and_cutoff() {
++        let ram = Ram::new(16);
++        assert_eq!(read(&ram, RAM_BASE + 12), Some(0));
++        for addr in [RAM_BASE - 4, RAM_BASE + 2, RAM_BASE + 16, 0x10804] {
++            assert_eq!(read(&ram, addr), None);
++        }
++        assert!(worthwhile(448, 128));
++        assert!(!worthwhile(447, 128));
++    }
++}
