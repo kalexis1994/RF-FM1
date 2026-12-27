@@ -12,14 +12,16 @@ const grants = JSON.parse(fs.readFileSync("package/web/community.json", "utf8"))
     kind: "file",
   }));
 const mock =
-  '<!doctype html><style>*{margin:0;border:0}iframe{width:100vw;height:100vh;display:block}</style><script>const values=[16,0,0,0,0,48000,480,1,0,16,240,0,900,100,...Array(56).fill(0),...Array(7).fill(64),100,0]; const events=[];addEventListener("message",e=>{const m=e.data,reply=msg=>e.source.postMessage({protocol:m.protocol,...msg},e.origin);if(m.kind==="ready")reply({kind:"context",surface:location.search?"config":"play",host:{lighting:"night",desktop_resource_picker:true}});if(m.kind!=="request")return;if(m.method==="plugin.parameters")return reply({kind:"response",ok:true,request_id:m.request_id,result:{values:values.map((value,index)=>({value,index})),panel_base64:"' +
+  '<!doctype html><style>*{margin:0;border:0}iframe{width:100vw;height:100vh;display:block}</style><script>const values=[16,0,0,0,0,48000,480,1,0,16,240,0,900,100,...Array(56).fill(0),...Array(7).fill(64),100,0]; const events=[],resources=[];const remote=location.search.includes("remote");addEventListener("message",e=>{const m=e.data,reply=msg=>e.source.postMessage({protocol:m.protocol,...msg},e.origin);if(m.kind==="ready")reply({kind:"context",surface:location.search.includes("config")?"config":"play",host:{lighting:"night",desktop_resource_picker:!remote}});if(m.kind!=="request")return;if(m.method==="plugin.parameters")return reply({kind:"response",ok:true,request_id:m.request_id,result:{values:values.map((value,index)=>({value,index})),panel_base64:"' +
   frame +
   '"}});' +
   'const answer=(result,error)=>reply({kind:"response",ok:!error,request_id:m.request_id,result,error});' +
   'if(m.method==="plugin.resource_bindings")return answer(' +
   JSON.stringify(grants) +
   ");" +
-  'if(m.method==="plugin.select_resource")return answer(null,"Selection cancelled");' +
+  'resources.push([m.method,m.params]);' +
+  'if(m.method==="plugin.select_resource")return remote?answer({grant_id:"new",display_name:"sloop-2.8.5.fwsc",resource_id:"firmware",kind:"file"}):answer(null,"Selection cancelled");' +
+  'if(m.method==="plugin.install_resource")return answer({});' +
   'if(m.method==="plugin.clear_resource"){values[78]=0;values[77]=100;values[7]=1;return answer({})}' +
   'if(m.method==="plugin.activate_resource"){if(m.params.grant_id!=="sloop-2.8.5.fwsc")return answer(null,"Rejected");values[7]=0;values[77]=46;values[78]=4285416624;return answer({})}' +
   'events.push([m.params.parameter_index,m.params.value]);reply({kind:"response",ok:true,request_id:m.request_id,result:{value:m.params.value}})})</script><iframe src="/play.html"></iframe>';
@@ -444,7 +446,19 @@ async function checkLight(frame) {
         expected,
       );
     assert.equal(events.length, 5);
-    await page.goto("https://test.invalid/?config");
+    // Browser PLAY can activate existing grants. New files and factory
+    // restore are only available from CONFIG on this host.
+    await page.goto("https://test.invalid/?remote");
+    const remote = page.frames().find((f) => f.parentFrame());
+    await remote.locator("#choose").click();
+    await remote.waitForSelector('.fwRow[data-grant-id="sloop-2.8.5.fwsc"]');
+    assert.equal(await remote.locator("#addFiles").isEnabled(), false);
+    assert.equal(await remote.locator('.fwRow[data-grant-id=""]').isEnabled(), false);
+    await remote.locator('.fwRow[data-grant-id="sloop-2.8.5.fwsc"]').click();
+    await remote.locator("#loadFirmware").click();
+    await remote.waitForSelector("#library", { state: "hidden", timeout: 3000 });
+    assert.equal(await page.evaluate(() => resources.at(-1)[0]), "plugin.activate_resource");
+    await page.goto("https://test.invalid/?config&remote");
     const config = page.frames().find((f) => f.parentFrame());
     await config.waitForSelector("#engine[open]", { timeout: 3000 });
     assert.equal(await config.locator("#deck").isVisible(), false);
@@ -453,6 +467,16 @@ async function checkLight(frame) {
     await page.keyboard.press("ArrowRight");
     await page.waitForFunction(() => events.length > 0);
     assert.deepEqual(await page.evaluate(() => events[0]), [0, 17]);
+    await config.locator("#configFirmware").click();
+    await config.locator("#addFiles").click();
+    await config.waitForSelector('.fwRow[data-grant-id="new"][aria-pressed="true"]');
+    assert.equal(await page.evaluate(() => resources.at(-1)[1].multiple), false);
+    await config.locator("#loadFirmware").click();
+    await config.waitForSelector("#library", { state: "hidden", timeout: 3000 });
+    assert.deepEqual(
+      await page.evaluate(() => resources.at(-1)),
+      ["plugin.install_resource", { target_resource_id: "firmware", grant_id: "new", entry_id: null }],
+    );
     assert.deepEqual(errors, []);
   } finally {
     await browser.close();

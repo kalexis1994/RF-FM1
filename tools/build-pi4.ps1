@@ -2,12 +2,9 @@
 param([string]$Store, [switch]$UpstreamJit)
 $ErrorActionPreference = 'Stop'
 $root = Split-Path -Parent $PSScriptRoot
-$hostRoot = Join-Path (Split-Path -Parent $root) 'rackforge'
-if (!$Store) {
-    $Store = Join-Path $hostRoot 'target/rf-fm1-host/release/rackforge-store.exe'
-    if (!(Test-Path $Store)) { $Store = Join-Path $hostRoot 'target/release/rackforge-store.exe' }
-}
-$Store = (Resolve-Path $Store).Path
+. "$PSScriptRoot/host-tools.ps1"
+if (!$Store) { $Store = Find-RackForgeExecutable 'rackforge-store' }
+$Store = (Resolve-Path -LiteralPath $Store).Path
 $oldLinker = $env:CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER
 $oldFlags = $env:CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_RUSTFLAGS
 Push-Location $root

@@ -1,0 +1,53 @@
+{
+  "schema_version": 2,
+  "plugin_id": "org.rackforge.rffm1",
+  "live_parameters": [
+    "master", "encoder_0", "encoder_1", "encoder_2", "encoder_3",
+    "encoder_4", "encoder_5", "encoder_6", "buffer_target", "emulated_clock"
+  ],
+  "home": {
+    "layout": "instrument",
+    "sections": [
+      {"title": "FM-1", "diagram": "dials", "controls": [
+        {"parameter": "encoder_2", "label": "K1"},
+        {"parameter": "encoder_3", "label": "K2"},
+        {"parameter": "encoder_4", "label": "K3"},
+        {"parameter": "encoder_5", "label": "K4"}
+      ]},
+      {"title": "Panel", "diagram": "dials", "controls": [
+        {"parameter": "encoder_0", "label": "Select"},
+        {"parameter": "encoder_1", "label": "Algo"},
+        {"parameter": "encoder_6", "label": "Preset"},
+        {"parameter": "master", "label": "Vol"}
+      ]}
+    ]
+  },
+  "menu": {
+    "layout": "carousel",
+    "items": [
+      {"target": "page:panel", "parameter": "encoder_0", "label": "Encoders"},
+      {"target": "page:panel", "parameter": "switch_0", "label": "Buttons"},
+      {"target": "page:panel", "parameter": "switch_10", "label": "Transport"},
+      {"target": "page:panel", "parameter": "master", "label": "Volume"},
+      {"target": "page:engine", "parameter": "buffer_target", "label": "Engine"},
+      {"target": "presets"},
+      {"target": "controls"}
+    ]
+  },
+  "pages": [
+    {"page": "panel", "title": "FM-1", "layout": "portrait", "accent": "cyan", "controls": [
+      {"parameter": "master", "widget": "knob"},
+      {"parameter": "encoder_0", "widget": "knob"},
+      {"parameter": "encoder_1", "widget": "knob"},
+      {"parameter": "encoder_2", "widget": "knob"},
+      {"parameter": "encoder_3", "widget": "knob"},
+      {"parameter": "encoder_4", "widget": "knob"},
+      {"parameter": "encoder_5", "widget": "knob"},
+      {"parameter": "encoder_6", "widget": "knob"}
+    ]},
+    {"page": "engine", "title": "Engine", "layout": "portrait", "accent": "green", "controls": [
+      {"parameter": "buffer_target", "label": "Buffer", "widget": "fader"},
+      {"parameter": "emulated_clock", "label": "Clock (restart)"}
+    ]}
+  ]
+}

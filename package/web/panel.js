@@ -493,6 +493,24 @@ function displayFirmware() {
     !connected || !!context?.isolated || loading;
   if (values[78] === 1) $("status").textContent = "Using fallback";
 }
+// RackForge allows activation of existing grants in PLAY. Picking a file
+// or clearing the override requires CONFIG or Desktop's native picker.
+function canManageFiles() {
+  return (
+    context?.surface === "config" ||
+    (context?.surface === "play" &&
+      !context.isolated &&
+      !!context.host?.desktop_resource_picker)
+  );
+}
+function updatePicker() {
+  $("addFiles").disabled = loading || picking || !canManageFiles();
+  $("addFiles").textContent = picking
+    ? "Choosing…"
+    : context?.host?.desktop_resource_picker
+      ? "+ Add files"
+      : "+ Add file";
+}
 function renderLibrary() {
   const query = $("filter").value.trim().toLowerCase();
   const list = $("choices");
@@ -525,6 +543,8 @@ function renderLibrary() {
     const row = document.createElement("button");
     row.type = "button";
     row.className = "fwRow";
+    row.disabled = factory && !canManageFiles();
+    row.dataset.grantId = grant.grant_id;
     row.setAttribute(
       "aria-pressed",
       String(grant.grant_id === chosen?.grant_id),
@@ -574,7 +594,9 @@ function resetChoice() {
   chosen = null;
   $("loadFirmware").disabled = true;
   $("loadFirmware").textContent = "Load";
-  $("fwDetail").textContent = "Choose a firmware to load";
+  $("fwDetail").textContent = canManageFiles()
+    ? "Choose a firmware to load"
+    : "Use CONFIG to add files or restore Felucca.";
 }
 function receiveGrants(items) {
   grants = items.filter(
@@ -585,20 +607,21 @@ function receiveGrants(items) {
   );
   renderLibrary();
 }
+let libraryRequest = 0;
 function openLibrary() {
   if (loading || library.open) return;
   release();
   resetChoice();
   $("filter").value = "";
   libraryError("");
-  renderLibrary();
+  receiveGrants([]);
   library.showModal();
-  $("addFiles").disabled = !context?.host?.desktop_resource_picker;
-  if ($("addFiles").disabled) {
-    libraryError("Open the updated RackForge Desktop to switch firmware.");
-    return;
-  }
+  updatePicker();
+  $("addFiles").disabled = true;
+  const id = ++libraryRequest;
   request("plugin.resource_bindings", {}, (items, error) => {
+    if (!library.open || id !== libraryRequest) return;
+    updatePicker();
     if (error || !Array.isArray(items))
       return libraryError(error || "Library unavailable.");
     receiveGrants(items);
@@ -614,23 +637,28 @@ library.oncancel = (e) => {
   if (loading || picking) e.preventDefault();
 };
 $("addFiles").onclick = () => {
-  if (loading || picking) return;
+  if (loading || picking || !canManageFiles()) return;
   picking = true;
   resetChoice();
   libraryError("");
-  $("addFiles").disabled = $("closeLibrary").disabled = true;
-  $("addFiles").textContent = "Choosing…";
+  $("closeLibrary").disabled = true;
+  updatePicker();
   request(
     "plugin.select_resource",
-    { resource_id: "firmware", extensions: ["fwsc"], multiple: true },
+    {
+      resource_id: "firmware",
+      extensions: ["fwsc"],
+      multiple: !!context.host?.desktop_resource_picker,
+    },
     (result, error) => {
       picking = false;
-      $("addFiles").disabled = $("closeLibrary").disabled = false;
-      $("addFiles").textContent = "+ Add files";
+      $("closeLibrary").disabled = false;
+      updatePicker();
       if (error) {
         if (!/cancel/i.test(error)) libraryError(error);
         return;
       }
+      if (!result || (Array.isArray(result) && !result.length)) return;
       const entries = (Array.isArray(result) ? result : [result]).filter(
         (f) => f?.grant_id && /\.fwsc$/i.test(f.display_name),
       );
@@ -642,7 +670,7 @@ $("addFiles").onclick = () => {
         ).values(),
       ]);
       const match = [...$("choices").children].find(
-        (el) => el.title === entries[0].display_name,
+        (el) => el.dataset.grantId === entries[0].grant_id,
       );
       match?.click();
       match?.scrollIntoView({ block: "nearest" });
@@ -651,7 +679,13 @@ $("addFiles").onclick = () => {
   );
 };
 $("loadFirmware").onclick = () => {
-  if (!chosen || loading || picking || !context?.host?.desktop_resource_picker)
+  if (
+    !chosen ||
+    loading ||
+    picking ||
+    context?.isolated ||
+    (!chosen.grant_id && !canManageFiles())
+  )
     return;
   const grant = chosen;
   const local = !!grant.grant_id;
@@ -681,12 +715,10 @@ $("loadFirmware").onclick = () => {
     },
     (_, error) => {
       library.classList.remove("working");
-      $("addFiles").disabled =
-        $("closeLibrary").disabled =
-        $("filter").disabled =
-          false;
+      $("closeLibrary").disabled = $("filter").disabled = false;
       if (error) {
         loading = false;
+        updatePicker();
         pendingName = "";
         resetChoice();
         libraryError(

@@ -4,15 +4,24 @@ name = "RF-FM1"
 short_name = "RF-FM1"
 description = "Play FM-1 firmware with MIDI, a live display and assignable controls. Switch between the included Felucca and your own firmware library."
 vendor = "RackForge"
-version = "0.3.15"
+version = "0.3.16"
 kind = "instrument"
 state_version = 1
 config_mode = true
 capabilities = ["audio_output", "midi_input", "presets", "state"]
+ui_layouts = ["little@1"]
+
+[midi]
+channel_model = "single_part"
+program_change = "plugin_defined"
+
+[[midi.input_buses]]
+id = "main"
+name = "Main"
 
 [api]
 major = 1
-minor = 9
+minor = 12
 
 [branding]
 icon = "branding/icon.png"

@@ -74,6 +74,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             std::thread::sleep(Duration::from_millis(10));
         }
         let elapsed = start.elapsed();
+        let startup_gaps = instance.get_parameter(3)?;
         // The ready block already consumed 10 ms of buffered audio.
         std::thread::sleep(Duration::from_millis(10));
         let mut peak = 0f32;
@@ -127,7 +128,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
         assert_ne!(instance.get_parameter(7)?, 2.);
         assert_eq!(instance.get_parameter(8)?, 0.);
-        let gaps = instance.get_parameter(3)?;
+        let playback_gaps = instance.get_parameter(3)? - startup_gaps;
         instance.deactivate()?;
         if !ready || !screen {
             return Err(format!("Startup failed at {progress}%").into());
@@ -146,7 +147,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             file.canonicalize()?
         );
         println!(
-            "READY {} in {:.2}s · baseline {background:.4} · C4 peak {peak:.4}{transport} · gaps {gaps}",
+            "READY {} in {:.2}s · baseline {background:.4} · C4 peak {peak:.4}{transport} · startup gaps {startup_gaps} · playback gaps {playback_gaps}",
             grant.display_name,
             elapsed.as_secs_f64()
         );

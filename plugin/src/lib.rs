@@ -8,7 +8,7 @@ use std::{ffi::c_void, fs::File, io::Read, slice, sync::Arc};
 use stream::{Stream, Warmup};
 
 const DESCRIPTION: &[u8] =
-    br#"{"schema_version":1,"id":"org.rackforge.rffm1","version":"0.3.15","state_version":1}"#;
+    br#"{"schema_version":1,"id":"org.rackforge.rffm1","version":"0.3.16","state_version":1}"#;
 include!(concat!(env!("OUT_DIR"), "/defaults.rs"));
 const SCHEMA: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/parameters.json"));
 const CATALOG:&[u8]=br#"{"schema_version":1,"banks":[{"id":"factory","name":"Firmware","order":0}],"presets":[{"id":"felucca","name":"Felucca 1.8.5","bank":"factory","category":"Groovebox","order":0,"tags":[]}]}"#;
@@ -465,7 +465,7 @@ pub unsafe extern "C" fn rackforge_plugin_connect_panel_v1(
 
 static API: PluginApiV1 = PluginApiV1 {
     struct_size: size_of::<PluginApiV1>() as u32,
-    api_version: pack_version(1, 9),
+    api_version: ABI_VERSION,
     runtime_descriptor_json: descriptor,
     parameter_schema_json: schema,
     preset_catalog_json: catalog,
@@ -543,6 +543,10 @@ mod tests {
         let manifest: PluginManifest =
             toml::from_str(include_str!("../../package/rackforge-plugin.toml")).unwrap();
         manifest.validate().unwrap();
+        assert_eq!(
+            pack_version(manifest.api.major, manifest.api.minor),
+            API.api_version
+        );
         serde_json::from_slice::<RuntimeDescriptor>(DESCRIPTION)
             .unwrap()
             .validate_against(&manifest)

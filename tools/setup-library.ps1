@@ -1,5 +1,6 @@
 # Populate only this repo's isolated audition library, never the user's store.
 $ErrorActionPreference='Stop'
+. "$PSScriptRoot/host-tools.ps1"
 Push-Location (Split-Path -Parent $PSScriptRoot)
 try {
     $library = Join-Path $PWD 'target/audition'
@@ -17,14 +18,7 @@ try {
         if ((Get-FileHash -LiteralPath $file).Hash -ne $item.sha256) { throw "Unexpected SHA-256 for $file" }
         $file
     }
-    $deps = (Resolve-Path '../rackforge/target/rf-fm1-ui/release/deps').Path
-    $libs=@()
-    foreach($crate in 'rackforge_core','rackforge_resource_host','rackforge_resource_api','rackforge_plugin_api') {
-        $rlib = Get-ChildItem "$deps/lib$crate-*.rlib" | Sort-Object LastWriteTime -Descending | Select-Object -First 1
-        $libs += '--extern',"$crate=$($rlib.FullName)"
-    }
-    rustc +1.98.0-x86_64-pc-windows-msvc --edition 2024 -O @libs -L "dependency=$deps" tools/check-library.rs -o target/check-library.exe
-    if($LASTEXITCODE){throw 'Compile failed'}
+    Build-RackForgeProbe 'check-library' @('rackforge-core', 'rackforge-resource-host', 'rackforge-resource-api', 'rackforge-plugin-api')
     & ./target/check-library.exe $packages[0].FullName $library @files
     if ($LASTEXITCODE) { throw 'Library check failed.' }
 } finally {

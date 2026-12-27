@@ -6,13 +6,10 @@ param(
 )
 $ErrorActionPreference = 'Stop'
 $root = Split-Path -Parent $PSScriptRoot
-$hostRoot = Join-Path (Split-Path -Parent $root) 'rackforge'
-$bin = Join-Path $hostRoot 'target/rf-fm1-ui/release'
-if (!$Desktop) { $Desktop = Join-Path $bin 'rackforge-desktop.exe' }
-if (!$Store) {
-    $Store = Join-Path $bin 'rackforge-store.exe'
-    if (!(Test-Path $Store)) { $Store = Join-Path $hostRoot 'target/release/rackforge-store.exe' }
-}
+. "$PSScriptRoot/host-tools.ps1"
+if (!$Desktop) { $Desktop = Find-RackForgeExecutable 'rackforge-desktop' }
+if (!$Store) { $Store = Find-RackForgeExecutable 'rackforge-store' }
+$Store = (Resolve-Path -LiteralPath $Store).Path
 function Assert-DesktopClosed {
     if (Get-Process -Name rackforge,rackforge-desktop,RackForge-Windows-x86_64 -ErrorAction SilentlyContinue) {
         throw 'Close RackForge Desktop before loading a new audition.'

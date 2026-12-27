@@ -1,4 +1,4 @@
-# RF-FM1 0.3.4 on Windows
+# RF-FM1 on Windows
 
 Close the older Desktop and open **Start RF-FM1.cmd** from this directory's
 parent. The launcher runs `dist/rackforge.exe` with the isolated library
@@ -6,10 +6,18 @@ in `target/audition`. Repeated builds replace `dist/RF-FM1.rfplugin`
 and preserve session settings. The installed copy of RackForge
 and its normal plugin store are independent of the audition.
 
-Version 0.3.4 includes Felucca. Earlier packages required an external file
-that could disappear when uninstalling the plugin. To check discovery and
-preset loading without external firmware without starting the audio engine,
-run ./tools/check-core.ps1 -InstallOnly after preparing the audition.
+The package includes Felucca. After preparing the audition, run
+`./tools/check-core.ps1 -InstallOnly` to check discovery, the factory
+preset and the SMALL controller pages without starting audio.
+
+## SMALL controllers
+
+Use the page buttons to switch between K1–K4 and the panel controls.
+Turn the encoder to focus a dial, press it to edit, then turn to adjust.
+The seven encoder values track controller travel (0–127). Each firmware
+decides what the resulting turns do. Read the instrument LCD for the
+actual setting. Master uses the FM-1 range of 0–1023.
+Changing the engine clock restarts the firmware.
 
 ## Firmware library
 
@@ -19,6 +27,11 @@ Search by name or author, select a row and click **Load**. The progress
 indicator follows startup. Switching stops notes and discards unsaved edits.
 Wait for Ready before playing. Select Felucca and click **Restore** to return
 to the bundled version.
+
+Browser PLAY can load a file already authorized by RackForge. Open CONFIG
+to select a new .fwsc file through the host browser or restore Felucca.
+File selection and activation are separate. Choosing a file leaves the
+current firmware running until you press **Load**.
 
 X0X 1.3.1 can start with an empty 909 pattern. Press the first white key
 on the panel to add a kick on step one, then press PLAY. A 36 ms buffer
@@ -169,7 +182,10 @@ py -3 tools/latency.py --block 480 --notes 4 --stress 10 --lead 20
 ~~~
 
 The Core check loads the installed DLL through the same native loader
-as Desktop. The Python panel test uses a Python callback on the publisher
+as Desktop. The probe builds its dependencies from the adjacent RackForge
+checkout using Rust 1.98.0 for MSVC. It checks the installed SVG symbols,
+both SMALL pages and all eight dial mappings against the DLL.
+The Python panel test uses a Python callback on the publisher
 to capture frames. A slow callback can skip screen updates. Use the Core probe for
 integration timing. The UI test runs headless with mock RackForge messages
 and the captured firmware screen. These tests use no MIDI or audio device.

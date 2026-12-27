@@ -5,9 +5,14 @@ Play the built-in Felucca 1.8.5 or select trusted local FM-1 firmware.
 PLAY connects the hardware controls and live LCD to the running firmware.
 Click the screen or Large LCD to switch to the emulator layout. Engine and
 CONFIG show audio settings and latency counters. Flash changes are temporary.
-In PLAY, click the current firmware name to search the library, load
-a different firmware or add several .fwsc files at once. See the
+In PLAY, tap the firmware name to switch between authorized files.
+Desktop can add several .fwsc files at once. In a browser, use CONFIG
+to add a file or restore Felucca. See the
 [firmware guide](docs/PANEL.md#firmware-library) before switching.
+
+On SMALL controllers, use the first page for the four firmware knobs
+and the second for Select, Algorithm, Presets and Master. The menu links
+to the panel buttons, transport and engine settings.
 
 ## Raspberry Pi 4B
 
@@ -20,7 +25,7 @@ audio equivalence tests and real-time results.
 The [panel guide](docs/PANEL.md) covers controls, the Core bridge and tests.
 On Windows, after preparing an audition, close the earlier Desktop and open
 **Start RF-FM1.cmd**. It uses the prepared host and library without rebuilding.
-For a new build, use the adjacent RackForge checkout with live panel and runtime resource support.
+For a new build, use the adjacent RackForge checkout with plugin API 1.12.
 Build the embedded web UI and Desktop as described in [Live audio](docs/LIVE.md).
 With Desktop closed, run the following in PowerShell 7 from this repository.
 
@@ -29,7 +34,9 @@ With Desktop closed, run the following in PowerShell 7 from this repository.
 ```
 
 The command builds RF-FM1 and copies the previously compiled Desktop from
-the adjacent RackForge checkout. The two Windows outputs are always
+the adjacent RackForge checkout. It picks the newest local Desktop and
+Store builds, including debug builds. Pass `-Desktop` and `-Store` to
+choose specific executables. The two Windows outputs are always
 `dist/RF-FM1.rfplugin` and `dist/rackforge.exe`. Use `-PrepareOnly` to
 refresh them without launching Desktop. The test session, audio settings
 and the latest logs stay in `target/audition`. Both paths are ignored by
