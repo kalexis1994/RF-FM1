@@ -840,7 +840,7 @@ function draw() {
   if ($("confirm").hidden && !writes.has(10)) $("clock").value = clock;
   $("target").textContent =
     target > lead + 0.05
-      ? "Host block requires " + target.toFixed(1) + " ms."
+      ? "Effective buffer for this block size: " + target.toFixed(1) + " ms."
       : "Raise the buffer if starved blocks increase.";
   if (rate)
     $("device").textContent = rate / 1000 + " kHz · " + block + " frames";

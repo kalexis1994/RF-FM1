@@ -16,6 +16,22 @@ type Stereo = [f32; 2];
 const BURST: usize = 64;
 const MAX_QUEUE: usize = 32768;
 
+// A late Windows callback can be followed immediately by the next one.
+// Reserve both for the two measured builds, rounded up to whole ms.
+// Bound the extra floor for unusually large host blocks. As before,
+// always accommodate one full callback and never exceed the ring.
+fn queue_target(rate: u32, block: usize, lead: u8, two_blocks: bool) -> usize {
+    let rate = rate as usize;
+    let floor_ms = if two_blocks {
+        (block * 2000).div_ceil(rate).min(24)
+    } else {
+        0
+    };
+    (rate * (lead as usize).max(floor_ms) / 1000)
+        .max(block)
+        .min(MAX_QUEUE)
+}
+
 // A single delayed render burst should not silence the whole lead.
 // If another underrun follows soon, rebuild the full reserve instead
 // of repeatedly restarting on too little audio.
@@ -182,16 +198,25 @@ impl Warmup {
     }
 }
 
+struct WorkerQueues {
+    events: Consumer<Message>,
+    audio: Producer<Sample>,
+    actions: Consumer<Action>,
+}
+
 fn worker(
     fw: &[u8],
     warmup: Warmup,
     rate: u32,
     shared: &Shared,
-    mut events: Consumer<Message>,
-    mut audio: Producer<Sample>,
-    mut actions: Consumer<Action>,
+    queues: WorkerQueues,
     sink: Option<Sink>,
 ) -> Result<()> {
+    let WorkerQueues {
+        mut events,
+        mut audio,
+        mut actions,
+    } = queues;
     let mut panel = Panel::new(sink)?;
     let mut epoch = 0;
     let mut engine = None;
@@ -373,7 +398,12 @@ impl Stream {
                     }
                 }
                 let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                    worker(&fw, warmup, rate, &state, rx, tx, ui, sink)
+                    let queues = WorkerQueues {
+                        events: rx,
+                        audio: tx,
+                        actions: ui,
+                    };
+                    worker(&fw, warmup, rate, &state, queues, sink)
                 }));
                 if !matches!(result, Ok(Ok(()))) {
                     state.failed.store(true, Release);
@@ -473,11 +503,15 @@ impl Stream {
         }
     }
 
-    pub fn process(&mut self, output: &mut [Stereo], midi: &[MidiEventV1], lead: u8) {
+    pub fn process(
+        &mut self,
+        output: &mut [Stereo],
+        midi: &[MidiEventV1],
+        lead: u8,
+        two_blocks: bool,
+    ) {
         self.block = output.len();
-        let target = (self.rate as usize * lead as usize / 1000)
-            .max(self.block)
-            .min(MAX_QUEUE);
+        let target = queue_target(self.rate, self.block, lead, two_blocks);
         let changed = self.shared.target.load(Relaxed) != target;
         if changed {
             self.shared.target.store(target, Release);
@@ -612,6 +646,19 @@ fn channel_message(e: &MidiEventV1) -> Option<([u8; 3], usize)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn windows_queue_reserve_tracks_host_blocks_and_rate() {
+        assert_eq!(queue_target(48000, 128, 16, true), 768);
+        assert_eq!(queue_target(48000, 256, 20, true), 960);
+        assert_eq!(queue_target(48000, 480, 16, true), 960);
+        assert_eq!(queue_target(48000, 512, 16, true), 1056);
+        assert_eq!(queue_target(44100, 512, 16, true), 1058);
+        assert_eq!(queue_target(48000, 512, 32, true), 1536);
+        assert_eq!(queue_target(48000, 512, 16, false), 768);
+        assert_eq!(queue_target(48000, 2048, 16, true), 2048);
+        assert_eq!(queue_target(48000, 2048, 16, false), 2048);
+    }
     #[cfg(feature = "pi4-jit")]
     #[test]
     fn recovery_preserves_startup_and_repeated_gap_reserve() {
@@ -673,7 +720,7 @@ mod tests {
         };
         let mut out = [[0.; 2]; 240];
         feed(40, 1);
-        stream.process(&mut out, &[], 20);
+        stream.process(&mut out, &[], 20, false);
         assert_eq!((out[39], out[40], stream.gaps), ([0.5; 2], [0.; 2], 1));
         feed(480, 1);
         let note = MidiEventV1 {
@@ -681,23 +728,23 @@ mod tests {
             length: 3,
             data: [0x90, 60, 100],
         };
-        stream.process(&mut out, &[note], 20);
+        stream.process(&mut out, &[note], 20, false);
         assert_eq!(out, [[0.5; 2]; 240]);
         assert_eq!(rx.pop().unwrap().at, 12040 + 960 + 3);
-        stream.process(&mut out, &[], 20);
-        stream.process(&mut out, &[], 20);
+        stream.process(&mut out, &[], 20, false);
+        stream.process(&mut out, &[], 20, false);
         feed(480, 1);
-        stream.process(&mut out, &[], 20);
+        stream.process(&mut out, &[], 20, false);
         assert_eq!(
             (out[0], stream.gaps, stream.audio.slots()),
             ([0.; 2], 3, 480)
         );
         feed(480, 1);
-        stream.process(&mut out, &[], 20);
+        stream.process(&mut out, &[], 20, false);
         assert_eq!(out, [[0.5; 2]; 240]);
         stream.reset();
         feed(480, 2);
-        stream.process(&mut out, &[], 20);
+        stream.process(&mut out, &[], 20, false);
         assert_eq!(
             (out[0], stream.taken, stream.audio.slots()),
             ([0.; 2], 0, 480)

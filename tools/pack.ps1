@@ -2,11 +2,16 @@
 # uses a freshly installed copy so even repeated builds of a version work.
 param(
     [Parameter(Mandatory)][string]$Store,
-    [switch]$Pi4
+    [switch]$Pi4,
+    [switch]$ReleaseBundle
 )
 $ErrorActionPreference = 'Stop'
 $root = Split-Path -Parent $PSScriptRoot
 $dist = Join-Path $root 'dist'
+if ($ReleaseBundle) {
+    if ($Pi4) { throw 'Choose either the Pi-only package or the release bundle.' }
+    $dist = Join-Path $dist 'release'
+}
 $target = Join-Path $root 'target'
 $name = if ($Pi4) { 'RF-FM1-linux-aarch64.rfplugin' } else { 'RF-FM1.rfplugin' }
 $work = Join-Path $target ('rfpack-' + [guid]::NewGuid().ToString('N'))
@@ -19,20 +24,28 @@ try {
     Copy-Item "$root/package/*" $stage -Recurse
     Copy-Item "$root/LICENSE.fm1-emu" $stage
     & "$PSScriptRoot/stage-firmware.ps1" -Stage $stage
-    if ($Pi4) {
+    if ($Pi4 -or $ReleaseBundle) {
         $manifest = "$stage/rackforge-plugin.toml"
         $template = Get-Content $manifest -Raw
         $windows = 'windows-x86_64 = "lib/rf_fm1_plugin.dll"'
         if (!$template.Contains($windows)) { throw 'Unexpected package template' }
-        $template.Replace($windows, 'linux-aarch64 = "lib/librf_fm1_plugin.so"') | Set-Content $manifest -Encoding utf8NoBOM
+        $linux = 'linux-aarch64 = "lib/librf_fm1_plugin.so"'
+        if ($ReleaseBundle) { $linux = "$windows`n$linux" }
+        $template.Replace($windows, $linux) | Set-Content $manifest -Encoding utf8NoBOM
         Copy-Item "$target/aarch64-unknown-linux-gnu/release/librf_fm1_plugin.so" "$stage/lib"
-    } else {
+    }
+    if (!$Pi4) {
         Copy-Item "$target/release/rf_fm1_plugin.dll" "$stage/lib"
+    }
+    if ($ReleaseBundle) {
+        # The host reads metadata from the ABI. The distribution audit runs offline.
+        cargo run --locked --manifest-path "$root/Cargo.toml" -p rf-fm1-plugin --example export_metadata -- "$stage/metadata"
+        if ($LASTEXITCODE) { throw 'Could not export plugin metadata' }
     }
     & $Store pack $stage $archive
     if ($LASTEXITCODE) { throw 'Could not pack plugin' }
 
-    if (!$Pi4) {
+    if (!$Pi4 -and !$ReleaseBundle) {
         $id = 'org.rackforge.rffm1'
         $storeRoot = "$target/audition/plugin-store"
         & $Store install-local $archive "$work/store"

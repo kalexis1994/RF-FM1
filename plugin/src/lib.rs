@@ -7,11 +7,11 @@ use sha2::{Digest, Sha256};
 use std::{ffi::c_void, fs::File, io::Read, slice, sync::Arc};
 use stream::{Stream, Warmup};
 
-const DESCRIPTION: &[u8] =
-    br#"{"schema_version":1,"id":"org.rackforge.rffm1","version":"0.3.16","state_version":1}"#;
+mod metadata;
+use metadata::{CATALOG, DESCRIPTION, SCHEMA};
 include!(concat!(env!("OUT_DIR"), "/defaults.rs"));
-const SCHEMA: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/parameters.json"));
-const CATALOG:&[u8]=br#"{"schema_version":1,"banks":[{"id":"factory","name":"Firmware","order":0}],"presets":[{"id":"felucca","name":"Felucca 1.8.5","bank":"factory","category":"Groovebox","order":0,"tags":[]}]}"#;
+const CORALFLOWER_SHA: &str = "73aa165f10e0340b53fe6d8b5b656b6e68ade46610bf0ef86aaabf9e91e594e1";
+const JIANT_SHA: &str = "3279e2b3782a4b7176ebd0dc676bfb774b5fcedb3b2f90b0b756318e31bf472e";
 const FIRMWARE_SHA: &str = "c4d82ec1a7f9fc2bfac3becaae0c871144d9143a7b79659bfce7fd8e7e95688f";
 
 macro_rules! metadata {
@@ -29,6 +29,7 @@ metadata!(catalog, CATALOG);
 struct Instance {
     fw: Arc<[u8]>,
     firmware_id: u32,
+    two_blocks: bool,
     warmup: Warmup,
     stream: Option<Stream>,
     master: u16,
@@ -104,9 +105,7 @@ pub unsafe extern "C" fn rackforge_plugin_validate_resource_v1(
 fn pi4_profile(sha: &str) -> (Warmup, u8, u32) {
     match sha {
         // CoralFlower 8.0.2 (experimental, dense chords can still underrun)
-        "73aa165f10e0340b53fe6d8b5b656b6e68ade46610bf0ef86aaabf9e91e594e1" => {
-            (Warmup::Note, 28, 54)
-        }
+        CORALFLOWER_SHA => (Warmup::Note, 28, 54),
         // Felucca
         FIRMWARE_SHA => (Warmup::ChordAndNote, 12, 42),
         // FMini-1
@@ -122,9 +121,7 @@ fn pi4_profile(sha: &str) -> (Warmup, u8, u32) {
             (Warmup::ChordAndNote, 22, 40)
         }
         // JIANT FM
-        "3279e2b3782a4b7176ebd0dc676bfb774b5fcedb3b2f90b0b756318e31bf472e" => {
-            (Warmup::ChordAndNote, 32, 40)
-        }
+        JIANT_SHA => (Warmup::ChordAndNote, 32, 40),
         // Skiff
         "a1823a4dc42b130fb7b29272fc093610a21dca7dead790c1bfa387c8852a1d8e" => {
             (Warmup::ChordAndNote, 22, 52)
@@ -150,6 +147,11 @@ fn profile(sha: &str, pi: bool) -> (Warmup, u8, u32) {
         return pi4_profile(sha);
     }
     match sha {
+        // Keep the audio sample rate and pitch under firmware control.
+        // Windows presets for these builds reduce the virtual CPU workload.
+        // CoralFlower also needs room for two 480-frame callbacks at 48 kHz.
+        JIANT_SHA if cfg!(windows) && !pi => (Warmup::None, 16, 90),
+        CORALFLOWER_SHA if cfg!(windows) && !pi => (Warmup::None, 20, 90),
         FIRMWARE_SHA if pi => (Warmup::ChordAndNote, 18, 42),
         FIRMWARE_SHA => (Warmup::Chord, DEFAULT_LEAD, DEFAULT_MHZ),
         // FMini-1 2.6.0
@@ -189,6 +191,7 @@ unsafe extern "C" fn create(host: *const HostApiV1) -> *mut c_void {
         warmup,
         fw,
         firmware_id,
+        two_blocks: cfg!(windows) && matches!(sha.as_str(), JIANT_SHA | CORALFLOWER_SHA),
         stream: None,
         master: 900,
         velocity: 100,
@@ -272,10 +275,10 @@ fn apply(v: &mut Instance, index: u32, value: f64, frame: u32) -> i32 {
         if next != *previous {
             let direction = 55 + 2 * encoder + u32::from(next > *previous);
             let count = u16::from(next.abs_diff(*previous));
-            if let Some(s) = &mut v.stream {
-                if !s.control(direction, count, v.velocity, frame) {
-                    return STATUS_INTERNAL_ERROR;
-                }
+            if let Some(s) = &mut v.stream
+                && !s.control(direction, count, v.velocity, frame)
+            {
+                return STATUS_INTERNAL_ERROR;
             }
             *previous = next;
         }
@@ -445,7 +448,7 @@ unsafe extern "C" fn process(p: *mut c_void, b: *const ProcessBlockV1) -> i32 {
         }
     }
     if let Some(s) = &mut v.stream {
-        s.process(out, events, v.lead);
+        s.process(out, events, v.lead, v.two_blocks);
     }
     STATUS_OK
 }
@@ -529,11 +532,16 @@ mod tests {
                     upstream
                 }
             );
-            if sha != FIRMWARE_SHA {
-                assert_eq!(profile(sha, false), fallback);
-            }
+            let desktop = match entry["name"].as_str().unwrap() {
+                "Felucca" => (Warmup::Chord, DEFAULT_LEAD, DEFAULT_MHZ),
+                "JIANT FM" if cfg!(windows) => (Warmup::None, 16, 90),
+                "CoralFlower" if cfg!(windows) => (Warmup::None, 20, 90),
+                _ => fallback,
+            };
+            assert_eq!(profile(sha, false), desktop);
             let same_display_id = format!("{}{}", &sha[..8], "0".repeat(56));
             assert_eq!(pi4_profile(&same_display_id), fallback);
+            assert_eq!(profile(&same_display_id, false), fallback);
         }
         assert_eq!(matched, 10);
     }
@@ -566,6 +574,7 @@ mod tests {
         let mut instance = Instance {
             fw: Arc::from([]),
             firmware_id: 0,
+            two_blocks: false,
             warmup: Warmup::Chord,
             stream: None,
             master: 700,

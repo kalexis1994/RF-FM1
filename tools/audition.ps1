@@ -1,6 +1,7 @@
 # Local Windows build. Never touches the user's installed plugin store.
 param(
     [switch]$PrepareOnly,
+    [switch]$UpstreamJit,
     [string]$Desktop,
     [string]$Store
 )
@@ -20,7 +21,13 @@ $originalPath = $env:PATH
 try {
     if (!$PrepareOnly) { Assert-DesktopClosed }
     if (Test-Path 'C:/msys64/ucrt64/bin') { $env:PATH = "C:\msys64\ucrt64\bin;$env:PATH" }
-    cargo build --release --locked -p rf-fm1-plugin
+    $jitArgs = @()
+    if (!$UpstreamJit) {
+        $win = py -3 "$PSScriptRoot/prepare-pi-jit.py" --windows
+        if ($LASTEXITCODE -or !$win) { throw 'Could not prepare the Windows emulator' }
+        $jitArgs = @('--config', ('paths=["' + $win + '/fm1-isa","' + $win + '/fm1-core","' + $win + '/fm1-soc"]'))
+    }
+    cargo build @jitArgs --release --locked -p rf-fm1-plugin
     if ($LASTEXITCODE) { throw 'RF-FM1 build failed' }
     $library = Join-Path $root 'target/audition'
     $session = "$library/data/sessions/live.main.json"

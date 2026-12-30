@@ -167,8 +167,9 @@ The earlier Linux AArch64 build used 45 MHz and 20 ms to leave some margin
 for other work. At 256 frames, 16 ms is worth trying on a lightly loaded
 system. The 40 MHz setting showed firmware deadline failures under heavier
 MIDI traffic. At 240 MHz the unpaced reference melody rendered at only
-0.39x real time on this Pi. The Windows build keeps the reference 240 MHz
-and 16 ms. At 480 frames a Windows test measured 23.51 ms median with no
+0.39x real time on this Pi. The reference Windows configuration uses 240 MHz
+and 16 ms. See [Windows profiles](WINDOWS.md) for exceptions. At 480 frames
+a Windows test measured 23.51 ms median with no
 starvation. Another run at the same settings had 24 starved blocks when
 the test host was up to 102 ms late. Results depend
 on scheduling, patches and concurrent plugins. Repeat the test on the

@@ -22,6 +22,12 @@ audio equivalence tests and real-time results.
 
 ## Play in RackForge Desktop
 
+On Windows, RF-FM1 0.3.17 selects tuned defaults for JIANT FM V10.9.26
+and CoralFlower 8.0.2. They use a 90 MHz emulated clock and request 16 ms
+and 20 ms of audio respectively. Engine shows the effective queue length
+when larger host blocks need more headroom. Saved clock settings take precedence.
+See [Windows performance](docs/WINDOWS.md) for tests and trade-offs.
+
 The [panel guide](docs/PANEL.md) covers controls, the Core bridge and tests.
 On Windows, after preparing an audition, close the earlier Desktop and open
 **Start RF-FM1.cmd**. It uses the prepared host and library without rebuilding.
@@ -33,7 +39,8 @@ With Desktop closed, run the following in PowerShell 7 from this repository.
 ./tools/audition.ps1
 ```
 
-The command builds RF-FM1 and copies the previously compiled Desktop from
+The command uses Python 3 via `py` and Git to prepare the optimized emulator
+under `target`. It builds RF-FM1 and copies the previously compiled Desktop from
 the adjacent RackForge checkout. It picks the newest local Desktop and
 Store builds, including debug builds. Pass `-Desktop` and `-Store` to
 choose specific executables. The two Windows outputs are always
@@ -46,6 +53,23 @@ complete upstream source archive, notices and licenses under firmware/.
 A new RackForge library needs no separate firmware installation.
 Open PLAY, wait for Ready and
 play a short note on a MIDI keyboard. Let the sound decay between readings.
+
+## Release bundle
+
+Use PowerShell 7 on Windows x64. Build both targets from the same checkout
+before packing. The Pi build requires the Rust `aarch64-unknown-linux-gnu`
+target. The scripts use the adjacent RackForge checkout for Desktop and Store.
+
+```powershell
+./tools/audition.ps1 -PrepareOnly
+./tools/build-pi4.ps1
+. ./tools/host-tools.ps1
+./tools/pack.ps1 -Store (Find-RackForgeExecutable 'rackforge-store') -ReleaseBundle
+```
+
+Publish `dist/release/RF-FM1.rfplugin`. It contains both native binaries,
+Felucca with its source and notices, and the Windows ABI metadata for
+offline checks. Each host reads the running plugin's own parameter defaults.
 
 ## Offline render on Windows
 

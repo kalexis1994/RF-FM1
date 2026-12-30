@@ -1,9 +1,10 @@
-"""Compare local FM-1 firmware on Linux/AArch64 using the real plugin ABI."""
+"""Compare local FM-1 firmware on Windows x64 or Linux ARM64 using the plugin ABI."""
 import argparse
 import ctypes as c
 import hashlib
 import json
 import statistics
+import sys
 import time
 from pathlib import Path
 
@@ -109,14 +110,16 @@ def run(dll, args, item):
         batch = (Event * 5)()
         block = Block(c.sizeof(Block), frames, 0, 2, None, c.addressof(pcm), c.addressof(batch))
         ptr = c.byref(block)
-        start = time.monotonic()
+        # Python 3.12 on Windows uses GetTickCount64 for monotonic()
+        # (15.625 ms here). Use QPC for both deadlines and measurements.
+        start = time.perf_counter()
         check(api.activate(instance, RATE, frames, 0, 2))
         while get(7) != 1:
-            if time.monotonic() - start > 40 or get(7) == 2:
+            if time.perf_counter() - start > 40 or get(7) == 2:
                 raise RuntimeError(f'Failed to prime at {get(77)}%')
             check(api.process(instance, ptr))
             time.sleep(step)
-        ready = time.monotonic()
+        ready = time.perf_counter()
         period = round(args.interval / step)
         beat = round(args.chord_ms / 1000 / step)
         voicing = (0, 4, 7, 12)[:args.voices]
@@ -125,6 +128,7 @@ def run(dll, args, item):
         pre = round(1.8 / step) if drums else period * args.notes
         onsets, calls, late = [], [], []
         short_runs = []
+        gap_blocks = []
         consecutive = 0
         previous_gaps = int(get(3))
         pending = transport = None
@@ -151,7 +155,7 @@ def run(dll, args, item):
                 if on:
                     pending = (i * frames + frames // 3, get(2), get(3))
             due = ready + i * step
-            delay = due - time.monotonic()
+            delay = due - time.perf_counter()
             if delay > 0:
                 time.sleep(delay)
             if drums:
@@ -165,17 +169,19 @@ def run(dll, args, item):
                 if args.thread_stats:
                     workers = worker_snapshot()
                 cpu_start = worker_seconds()
-                wall_start = time.monotonic()
+                wall_start = time.perf_counter()
                 gaps_pre, dma_pre, screens_pre = int(get(3)), int(get(11)), screens
-            t = time.monotonic()
+            t = time.perf_counter()
             check(api.process(instance, ptr))
-            calls.append((time.monotonic() - t) * 1e6)
+            calls.append((time.perf_counter() - t) * 1e6)
             late.append((t - due) * 1000)
             if get(7) == 2:
                 raise RuntimeError('Worker stopped')
             if args.gap_stats:
                 gaps_now = int(get(3))
                 if gaps_now > previous_gaps:
+                    if len(gap_blocks) < 20:
+                        gap_blocks.append(i)
                     consecutive += 1
                 elif consecutive:
                     short_runs.append(consecutive)
@@ -204,7 +210,7 @@ def run(dll, args, item):
                         break
                 if (i + 1) * frames - origin > RATE // 2:
                     pending = None
-        wall = time.monotonic() - wall_start
+        wall = time.perf_counter() - wall_start
         cpu = worker_seconds() - cpu_start
         details = {}
         if not drums and (args.chord_ms != 240 or args.voices != 4):
@@ -216,7 +222,7 @@ def run(dll, args, item):
                 short_runs.append(consecutive)
             # Include the partially filled callback. These durations bound
             # the affected host time, including audio that did make it out.
-            details.update(gap_runs=len(short_runs),
+            details.update(gap_runs=len(short_runs), first_gap_blocks=gap_blocks,
                            max_run_ms=round(max(short_runs, default=0) * step * 1000, 2),
                            mean_run_ms=round(statistics.mean(short_runs) * step * 1000, 2)
                            if short_runs else 0)
@@ -241,9 +247,10 @@ if __name__ == '__main__':
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--package', type=Path, default=Path('unpacked'))
     parser.add_argument('--files', type=Path, default=Path('.'))
-    parser.add_argument('--defaults', action='store_true', help='Keep firmware-specific plugin defaults')
-    parser.add_argument('--lead', type=int, choices=range(6, 49), metavar='MS', help='Override queue length (baseline 20)')
-    parser.add_argument('--mhz', type=int, choices=range(40, 241), metavar='MHZ', help='Override emulated clock (baseline 45)')
+    parser.add_argument('--defaults', action='store_true', default=sys.platform == 'win32',
+                        help='Keep firmware-specific plugin defaults (automatic on Windows)')
+    parser.add_argument('--lead', type=int, choices=range(6, 49), metavar='MS', help='Override queue length (Linux baseline 20)')
+    parser.add_argument('--mhz', type=int, choices=range(40, 241), metavar='MHZ', help='Override emulated clock (Linux baseline 45)')
     parser.add_argument('--block', type=int, choices=[128, 256, 480, 512], default=128)
     parser.add_argument('--notes', type=int, default=3)
     parser.add_argument('--interval', type=float, default=1.8)
@@ -268,7 +275,10 @@ if __name__ == '__main__':
         parser.error('The chord interval must leave room for the release')
     if args.notes < 0 or args.stress < 1 or args.interval < 1:
         parser.error('Invalid duration')
-    lib = c.CDLL(str((args.package / 'lib/librf_fm1_plugin.so').resolve()))
+    if args.thread_stats and not sys.platform.startswith('linux'):
+        parser.error('--thread-stats requires Linux /proc')
+    binary = 'rf_fm1_plugin.dll' if sys.platform == 'win32' else 'librf_fm1_plugin.so'
+    lib = c.CDLL(str((args.package / 'lib' / binary).resolve()))
     lib.rackforge_plugin_entry_v1.restype = c.POINTER(Api)
     lib.rackforge_plugin_connect_panel_v1.argtypes = [P, P, PANEL]
     lib.rackforge_plugin_connect_panel_v1.restype = None

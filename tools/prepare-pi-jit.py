@@ -1,4 +1,5 @@
 """Prepare the pinned FM-1 emulator crates for a Cargo path override, outside Cargo's cache."""
+import argparse
 import hashlib
 import io
 import json
@@ -27,20 +28,21 @@ def run(*cmd):
     return subprocess.check_output(cmd, cwd=ROOT)
 
 
-def prepare():
+def prepare(windows=False):
     # The override must have exactly the dependency graph in Cargo.lock.
     metadata = json.loads(run("cargo", "metadata", "--locked", "--format-version", "1",
-                              "--filter-platform", TARGET))
+                              "--filter-platform", "x86_64-pc-windows-gnu" if windows else TARGET))
     packages = []
     for name in ("fm1-isa", "fm1-core", "fm1-soc"):
         pkg, = [p for p in metadata["packages"] if p["name"] == name]
         if pkg["source"] != f"git+{GIT}?rev={REV}#{REV}":
-            raise RuntimeError(f"{name} changed. Review the Pi patches against the new revision.")
+            raise RuntimeError(f"{name} changed. Review the emulator patches against the new revision.")
         packages.append(pkg)
-    patches = [p.read_bytes().replace(b"\r\n", b"\n")
-               for p in (PATCH, SYNC, DSP, PARALLEL, DUAL, MATH, CHAIN, SLICE, QUEUE, VOICES)]
+    files = (SYNC, QUEUE, VOICES) if windows else (
+        PATCH, SYNC, DSP, PARALLEL, DUAL, MATH, CHAIN, SLICE, QUEUE, VOICES)
+    patches = [p.read_bytes().replace(b"\r\n", b"\n") for p in files]
     key = hashlib.sha256(REV.encode() + b"".join(patches) + Path(__file__).read_bytes()).hexdigest()[:16]
-    dest = ROOT / "target" / ("fm1-pi-" + key)
+    dest = ROOT / "target" / (("fm1-win-" if windows else "fm1-pi-") + key)
     if not dest.is_dir():
         dest.parent.mkdir(exist_ok=True)
         with tempfile.TemporaryDirectory(dir=dest.parent) as temp:
@@ -74,13 +76,18 @@ publish = false
 {dependency}
 """
                 (folder / "Cargo.toml").write_text(manifest, encoding="utf-8")
-            for index, patch in enumerate(patches):
-                folder = stage / "fm1-core" if index == 0 else stage
+            for source, patch in zip(files, patches):
+                folder = stage / "fm1-core" if source == PATCH else stage
+                # Share the scheduler, peripheral and decoder changes only.
+                # Keep the pinned x86-64 code generator on Windows.
+                skip = ["--exclude=*/fm1-core/src/jit.rs"] if windows else []
                 subprocess.run(["git", "apply", "--directory=" + folder.relative_to(ROOT).as_posix(),
-                                "--whitespace=error", "-"], cwd=ROOT, input=patch, check=True)
+                                *skip, "--whitespace=error", "-"], cwd=ROOT, input=patch, check=True)
             stage.rename(dest)
     return dest.relative_to(ROOT).as_posix()
 
 
 if __name__ == "__main__":
-    print(prepare())
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--windows", action="store_true")
+    print(prepare(parser.parse_args().windows))

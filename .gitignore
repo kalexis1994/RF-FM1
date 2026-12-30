@@ -5,3 +5,4 @@
 *.fm1save
 *.wav
 /dist/
+__pycache__/
