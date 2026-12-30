@@ -1,9 +1,9 @@
 [workspace]
 resolver = "3"
-members = ["plugin", "crates/rf-fm1-engine", "tools/rf-fm1-lab"]
+members = ["plugin", "portable", "crates/rf-fm1-engine", "tools/rf-fm1-lab"]
 
 [workspace.package]
-version = "0.3.17"
+version = "0.3.18"
 edition = "2024"
 publish = false
 

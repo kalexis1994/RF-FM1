@@ -1,0 +1,21 @@
+[package]
+name = "rf-fm1-portable"
+edition.workspace = true
+version.workspace = true
+publish.workspace = true
+build = "../plugin/build.rs"
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+rf-fm1-engine.workspace = true
+rackforge-plugin-sdk = { path = "../../rackforge/crates/rackforge-plugin-sdk" }
+sha2.workspace = true
+
+[build-dependencies]
+serde_json = "1"
+
+[[example]]
+name = "export_portable_metadata"
+path = "../plugin/examples/export_metadata.rs"

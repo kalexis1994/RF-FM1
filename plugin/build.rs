@@ -1,7 +1,7 @@
 use std::{env, fs, path::PathBuf};
 
 fn main() {
-    println!("cargo:rerun-if-changed=parameters.json");
+    println!("cargo:rerun-if-changed=../plugin/parameters.json");
     let dir = PathBuf::from(env::var_os("OUT_DIR").unwrap());
     let mut schema: serde_json::Value =
         serde_json::from_str(include_str!("parameters.json")).unwrap();
@@ -73,7 +73,9 @@ fn main() {
     let p = &mut schema["parameters"];
     assert_eq!(p[0]["id"], "buffer_target");
     assert_eq!(p[10]["id"], "emulated_clock");
-    if env::var("CARGO_CFG_TARGET_OS").unwrap() == "linux"
+    if env::var("CARGO_PKG_NAME").unwrap() == "rf-fm1-portable" {
+        p[10]["kind"]["default"] = 42.into();
+    } else if env::var("CARGO_CFG_TARGET_OS").unwrap() == "linux"
         && env::var("CARGO_CFG_TARGET_ARCH").unwrap() == "aarch64"
     {
         p[0]["kind"]["default"] = 20.into();

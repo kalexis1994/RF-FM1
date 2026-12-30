@@ -1,5 +1,5 @@
-//! Native FM-1 engine. Machine::run may compile code and allocate.
-//! Keep this module off the RackForge audio callback.
+//! FM-1 machine and panel shared by the native worker and portable interpreter.
+pub mod panel;
 use anyhow::{Result, ensure};
 use fm1_soc::{
     Board,

@@ -778,6 +778,7 @@ function draw() {
   ] = values;
   const ready = canPlay(),
     failed = status === 2;
+  const direct = ready && target === 0;
   if (previousStatus !== status) {
     if (status !== 1) {
       release();
@@ -789,7 +790,7 @@ function draw() {
     if (ready && !hasFrame)
       bootTimer = setTimeout(() => {
         if (!hasFrame) {
-          $("bootLabel").textContent = "Waiting for LCD";
+          $("bootLabel").textContent = direct ? "WebAssembly ready" : "Waiting for LCD";
           sync();
         }
       }, 2500);
@@ -818,7 +819,7 @@ function draw() {
           ? "Loading"
           : values[77] < 100
             ? "Starting"
-            : "Preparing LCD";
+            : direct ? "WebAssembly ready" : "Preparing LCD";
   $("bootName").textContent = failed
     ? "Choose another firmware"
     : pendingName || activeName();
@@ -829,17 +830,18 @@ function draw() {
     el.setAttribute("aria-disabled", String(!ready));
     el.tabIndex = ready ? 0 : -1;
   }
-  for (const id of ["lead", "clock"]) $(id).disabled = !connected;
+  $("lead").disabled = !connected || direct;
+  $("clock").disabled = !connected;
   $("restart").disabled = !ready;
   if (!connected) return;
   if (!writes.has(12)) dials.get("master").display(master);
   if (!writes.has(0) && !$("lead").matches(":active")) {
     $("lead").value = lead;
-    $("buffer").textContent = lead + " ms";
+    $("buffer").textContent = direct ? "Direct" : lead + " ms";
   }
   if ($("confirm").hidden && !writes.has(10)) $("clock").value = clock;
   $("target").textContent =
-    target > lead + 0.05
+    direct ? "WebAssembly processes audio directly in host blocks." : target > lead + 0.05
       ? "Effective buffer for this block size: " + target.toFixed(1) + " ms."
       : "Raise the buffer if starved blocks increase.";
   if (rate)
@@ -952,8 +954,8 @@ $("clear").onclick = () => {
   for (const i of [2, 3, 4, 8, 11]) base[i] = values[i];
   draw();
 };
-for (let mhz = 40; mhz <= 240; mhz += 5)
-  $("clock").add(new Option(mhz + " MHz", mhz));
+for (let mhz = 40; mhz <= 240; mhz++)
+  if (mhz % 5 === 0 || mhz === 42) $("clock").add(new Option(mhz + " MHz", mhz));
 function confirmRestart(index, value) {
   confirmIndex = index;
   confirmValue = value;

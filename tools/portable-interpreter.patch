@@ -1,0 +1,16 @@
+--- a/fm1-core/src/jit_wasm.rs
++++ b/fm1-core/src/jit_wasm.rs
+@@ -28,9 +28,6 @@
+ use std::sync::atomic::{AtomicU32, Ordering};
+-
++
+-#[link(wasm_import_module = "env")]
+-extern "C" {
+-    /// Compile a module and install its `run` in the function table: the table index, 0 on
+-    /// failure. The module imports the three helpers as functions (`env.h_read`, `h_write`,
+-    /// `h_op`): the host takes them from the table at these indices.
+-    fn fm1_jit_compile(bytes: *const u8, len: usize, h_read: u32, h_write: u32, h_op: u32) -> u32;
++// RackForge wasm-v1 components have no imports. Always use the interpreter.
++unsafe fn fm1_jit_compile(_: *const u8, _: usize, _: u32, _: u32, _: u32) -> u32 {
++    0
+ }

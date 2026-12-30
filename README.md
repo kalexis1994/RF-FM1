@@ -1,6 +1,7 @@
 # RF-FM1
 
-Native RackForge instrument for Windows x64 and Raspberry Pi 4B (Linux aarch64).
+RackForge instrument with an import-free WebAssembly processor and optimized
+native builds for Windows x64 and Raspberry Pi 4B (Linux aarch64).
 Play the built-in Felucca 1.8.5 or select trusted local FM-1 firmware.
 PLAY connects the hardware controls and live LCD to the running firmware.
 Click the screen or Large LCD to switch to the emulator layout. Engine and
@@ -54,7 +55,34 @@ A new RackForge library needs no separate firmware installation.
 Open PLAY, wait for Ready and
 play a short note on a MIDI keyboard. Let the sound decay between readings.
 
-## Release bundle
+## Portable build
+
+Build the portable package with Rust 1.98.0, the `wasm32-unknown-unknown`
+target, PowerShell 7 and the adjacent RackForge checkout. Build RackForge
+Store first. Run these commands from the RF-FM1 root.
+
+```powershell
+./tools/build-portable.ps1
+node tools/check-portable.cjs
+```
+
+The browser check uses Chrome and the same `target/ui-test` Playwright Core
+installation as the panel test. It compares Node and Chrome PCM checksums,
+tests the panel snapshot, MIDI, state and encoders, and reports render timing.
+
+Publish `dist/release/RF-FM1-Portable.rfplugin` alongside the native bundle.
+Both carry the same firmware and parameter IDs. Install only one variant per
+plugin store. The portable processor runs Felucca at 42 MHz by default and
+renders directly in host blocks. The native queue setting is retained for
+session compatibility. RackForge web 0.1.45 reads the optional LCD snapshot.
+Hosts without this extension can still play MIDI and edit the parameters.
+Performance depends on hardware, firmware, clock setting and host load.
+On the development PC the Chrome and Node tests matched at 44.1 and 48 kHz.
+Individual 128-frame calls sometimes exceeded their deadline under load.
+These short checks do not establish sustained live performance on other
+devices or with other firmware. Prefer the native package where available.
+
+## Native release bundle
 
 Use PowerShell 7 on Windows x64. Build both targets from the same checkout
 before packing. The Pi build requires the Rust `aarch64-unknown-linux-gnu`

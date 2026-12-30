@@ -28,21 +28,25 @@ def run(*cmd):
     return subprocess.check_output(cmd, cwd=ROOT)
 
 
-def prepare(windows=False):
+def prepare(windows=False, portable=False):
     # The override must have exactly the dependency graph in Cargo.lock.
     metadata = json.loads(run("cargo", "metadata", "--locked", "--format-version", "1",
-                              "--filter-platform", "x86_64-pc-windows-gnu" if windows else TARGET))
+                              "--filter-platform", "wasm32-unknown-unknown" if portable else
+                              "x86_64-pc-windows-gnu" if windows else TARGET))
     packages = []
     for name in ("fm1-isa", "fm1-core", "fm1-soc"):
         pkg, = [p for p in metadata["packages"] if p["name"] == name]
         if pkg["source"] != f"git+{GIT}?rev={REV}#{REV}":
             raise RuntimeError(f"{name} changed. Review the emulator patches against the new revision.")
         packages.append(pkg)
-    files = (SYNC, QUEUE, VOICES) if windows else (
+    files = (SYNC, QUEUE, VOICES) if windows or portable else (
         PATCH, SYNC, DSP, PARALLEL, DUAL, MATH, CHAIN, SLICE, QUEUE, VOICES)
+    if portable:
+        files += (ROOT / "tools/portable-interpreter.patch",)
     patches = [p.read_bytes().replace(b"\r\n", b"\n") for p in files]
     key = hashlib.sha256(REV.encode() + b"".join(patches) + Path(__file__).read_bytes()).hexdigest()[:16]
-    dest = ROOT / "target" / (("fm1-win-" if windows else "fm1-pi-") + key)
+    prefix = "fm1-wasm-" if portable else "fm1-win-" if windows else "fm1-pi-"
+    dest = ROOT / "target" / (prefix + key)
     if not dest.is_dir():
         dest.parent.mkdir(exist_ok=True)
         with tempfile.TemporaryDirectory(dir=dest.parent) as temp:
@@ -80,7 +84,7 @@ publish = false
                 folder = stage / "fm1-core" if source == PATCH else stage
                 # Share the scheduler, peripheral and decoder changes only.
                 # Keep the pinned x86-64 code generator on Windows.
-                skip = ["--exclude=*/fm1-core/src/jit.rs"] if windows else []
+                skip = ["--exclude=*/fm1-core/src/jit.rs"] if windows or portable else []
                 subprocess.run(["git", "apply", "--directory=" + folder.relative_to(ROOT).as_posix(),
                                 *skip, "--whitespace=error", "-"], cwd=ROOT, input=patch, check=True)
             stage.rename(dest)
@@ -89,5 +93,7 @@ publish = false
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--windows", action="store_true")
-    print(prepare(parser.parse_args().windows))
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--windows", action="store_true")
+    mode.add_argument("--portable", action="store_true")
+    print(prepare(**vars(parser.parse_args())))

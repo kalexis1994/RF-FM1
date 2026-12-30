@@ -178,6 +178,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "rackforge-plugin-sdk"
+version = "0.1.44"
+
+[[package]]
 name = "rackforge-program-api"
 version = "0.1.44"
 dependencies = [
@@ -197,7 +201,7 @@ dependencies = [
 
 [[package]]
 name = "rf-fm1-engine"
-version = "0.3.17"
+version = "0.3.18"
 dependencies = [
  "anyhow",
  "fm1-soc",
@@ -205,7 +209,7 @@ dependencies = [
 
 [[package]]
 name = "rf-fm1-lab"
-version = "0.3.17"
+version = "0.3.18"
 dependencies = [
  "anyhow",
  "hound",
@@ -215,7 +219,7 @@ dependencies = [
 
 [[package]]
 name = "rf-fm1-plugin"
-version = "0.3.17"
+version = "0.3.18"
 dependencies = [
  "anyhow",
  "rackforge-plugin-api",
@@ -225,6 +229,16 @@ dependencies = [
  "sha2",
  "toml",
  "windows-sys",
+]
+
+[[package]]
+name = "rf-fm1-portable"
+version = "0.3.18"
+dependencies = [
+ "rackforge-plugin-sdk",
+ "rf-fm1-engine",
+ "serde_json",
+ "sha2",
 ]
 
 [[package]]
